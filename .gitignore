@@ -17,8 +17,8 @@
 
 # Riammetti la cartella custom_components e tutto il suo contenuto
 !custom_components/
-!custom_components/ialarm_mk2/
-!custom_components/ialarm_mk2/**
+!custom_components/ialarm_mk2_new/
+!custom_components/ialarm_mk2_new/**
 
 # =========================
 # Ignora file generati da Python
