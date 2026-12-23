@@ -1,7 +1,7 @@
 {
-  "name": "iAlarm-MK Integration 2",
+  "name": "iAlarm-MK Integration 2 new",
   "content_in_root": false,
-  "domains": ["ialarm_mk2"],
+  "domains": ["ialarm_mk2_new"],
   "homeassistant": "2026.9.0",
   "country": ["global"],
   "iot_class": "cloud_polling",
