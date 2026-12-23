@@ -94,7 +94,7 @@ class IAlarmMkZoneBypassSwitch(
         }
 
     async def _async_set_bypass(self, enabled: bool) -> None:
-        """Set zone bypass and verify the result."""
+        """Set zone bypass and update state immediately on panel ACK."""
         coordinator = self.coordinator
         alarm = coordinator.hub.ialarmmk
 
@@ -113,7 +113,7 @@ class IAlarmMkZoneBypassSwitch(
         )
 
         try:
-            await self.hass.async_add_executor_job(
+            response = await self.hass.async_add_executor_job(
                 alarm.set_zone_bypass,
                 self._zone_index,
                 enabled,
@@ -125,30 +125,50 @@ class IAlarmMkZoneBypassSwitch(
             )
             raise HomeAssistantError("Unable to send zone bypass command.") from err
 
+        # If the panel ACKed the command (Err == 0), update the cached bitmask
+        # immediately so the UI reflects it right away without racing GetByWay().
+        sensor = self._get_sensor()
+        ack_ok = (
+            isinstance(response, dict)
+            and response.get("Err") in (None, 0, "0", "00")
+            and response.get("En") in (None, enabled)
+        )
+        if sensor is not None and ack_ok:
+            if enabled:
+                sensor.state |= alarm.ZONE_BYPASS
+            else:
+                sensor.state &= ~alarm.ZONE_BYPASS
+            coordinator.async_set_updated_data(coordinator.data)
+
         try:
             await coordinator.async_request_refresh()
         except Exception as err:
-            raise HomeAssistantError(
-                "Bypass command sent, but state refresh failed."
-            ) from err
+            if not ack_ok:
+                raise HomeAssistantError(
+                    "Bypass command sent, but state refresh failed."
+                ) from err
+            _LOGGER.warning(
+                "Bypass command accepted for zone %s, but refresh failed: %s",
+                self._zone_index,
+                err,
+            )
 
-        if not coordinator.last_update_success:
+        if not coordinator.last_update_success and not ack_ok:
             raise HomeAssistantError("Bypass command sent, but state refresh failed.")
 
         sensor = self._get_sensor()
-
         if sensor is None or sensor.last_fetch_time is None:
             raise HomeAssistantError("Zone status unavailable after bypass command.")
 
         actual_state = bool(sensor.state & alarm.ZONE_BYPASS)
-
-        if actual_state != enabled:
+        if actual_state != enabled and not ack_ok:
             raise HomeAssistantError("Bypass state does not match the requested value.")
 
         _LOGGER.info(
-            "Zone bypass verified: zone=%s, enabled=%s.",
+            "Zone bypass updated: zone=%s, enabled=%s (refreshed=%s).",
             self._zone_index,
             enabled,
+            actual_state,
         )
 
     async def async_turn_on(self, **kwargs) -> None:
