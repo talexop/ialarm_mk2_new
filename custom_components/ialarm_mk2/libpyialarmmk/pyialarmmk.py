@@ -1,18 +1,7 @@
 # Copyright (C) 2022, ServiceA3
 # Copyright (C) 2018, Andrea Tuccia
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License
-# along with this program. If not, see <http://www.gnu.org/licenses/>.
+# Licensed under the GNU General Public License, version 3 or later.
+# See <http://gnu.org/licenses/>.
 
 import asyncio
 import contextlib
@@ -21,9 +10,11 @@ import logging
 import random
 import re
 import socket
+import threading
 import time
 import uuid
 from collections import OrderedDict as OD
+from datetime import datetime, timezone
 
 import xmltodict
 from lxml import etree
@@ -31,6 +22,8 @@ from lxml import etree
 from ..const import IALARMMK_P2P_PREFIX_TASK_NAME
 
 _LOGGER = logging.getLogger(__name__)
+
+_MAX_PAT_PAYLOAD = 10 * 1024 * 1024  # 10 MiB safety cap
 
 
 class ConnectionError(Exception):
@@ -53,73 +46,182 @@ class ResponseError(Exception):
     pass
 
 
+def _split_uid(uid: str) -> tuple[str, str]:
+    uid_str = str(uid)
+    return tuple(uid_str.split("|", 1)) if "|" in uid_str else (uid_str, uid_str)
+
+
+def _parse_pat_alarm_time_utc(value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return (
+            datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+            .replace(tzinfo=timezone.utc)
+            .isoformat()
+        )
+    except ValueError:
+        return ""
+
+
+def _merge_interval(
+    intervals: list[tuple[int, int]], start: int, end: int
+) -> list[tuple[int, int]]:
+    intervals.append((start, end))
+    intervals.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in intervals:
+        if not merged or s > merged[-1][1]:
+            merged.append((s, e))
+        elif e > merged[-1][1]:
+            merged[-1] = (merged[-1][0], e)
+    return merged
+
+
+def _pat_reassemble_chunk(
+    reassembly: dict[tuple[bytes, int], tuple[int, bytearray, list[tuple[int, int]]]],
+    key: tuple[bytes, int],
+    total: int,
+    offset: int,
+    chunk: bytes,
+) -> bytes | None:
+    chunk_len = len(chunk)
+    if total < 0 or offset < 0 or total > _MAX_PAT_PAYLOAD or offset + chunk_len > total:
+        raise ValueError(
+            f"Invalid PAT chunk bounds: total={total}, offset={offset}, len={chunk_len}"
+        )
+    if total == 0:
+        reassembly.pop(key, None)
+        return b""
+    entry = reassembly.get(key)
+    if entry is None or entry[0] != total:
+        if entry is None and len(reassembly) >= 64:
+            reassembly.pop(next(iter(reassembly)))
+        entry = (total, bytearray(total), [])
+        reassembly[key] = entry
+    _, buf, intervals = entry
+    if chunk_len:
+        buf[offset:offset + chunk_len] = chunk
+        intervals[:] = _merge_interval(intervals, offset, offset + chunk_len)
+    if intervals == [(0, total)]:
+        reassembly.pop(key, None)
+        return bytes(buf)
+    return None
+
+
+def _build_pat_login_xml(
+    account: str,
+    pwd: str,
+    ident: str | None = None,
+    push_en: bool = False,
+    pem: int = 142,
+    lang_code: int = 2057,
+) -> bytes:
+    ident = (ident or "").strip() or str(uuid.uuid4())
+    pem_val = int(pem or 142)
+    lang_val = int(lang_code or 2057)
+    from xml.sax.saxutils import escape
+
+    push_val = "T" if push_en else "F"
+    return (
+        "<Root><Pat><Login>"
+        f"<Account>STR,{len(account.encode('utf-8'))}|{escape(account)}</Account>"
+        "<Uuid>STR,0|</Uuid>"
+        f"<Psw>PWD,{len(pwd.encode('utf-8'))}|{escape(pwd)}</Psw>"
+        "<RegType>STR,7|android</RegType>"
+        "<Version/><Mode/><Ip/><Port/>"
+        f"<IdentityId>STR,{len(ident.encode('utf-8'))}|{escape(ident)}</IdentityId>"
+        f"<Pem>S32,{pem_val},{pem_val}|{pem_val}</Pem>"
+        f"<PushEn>BOL|{push_val}</PushEn>"
+        f"<LangCode>S32,{lang_val},{lang_val}|{lang_val}</LangCode><Err/>"
+        "</Login></Pat></Root>"
+    ).encode("utf-8")
+
+
+def _build_pat_frame(tag: bytes, seq: int, xml_bytes: bytes) -> bytes:
+    n = len(xml_bytes)
+    return b"!paT%sXMLD%04d0000%08d00000000%04d" % (tag, seq, n, n) + xml_bytes + b"%04d" % n
+
+
 class iAlarmMkClient:
     seq = 0
-    timeout = 10
+    timeout = 8
+    _last_credentials: dict[str, tuple[str, str]] = {}
 
     def __init__(self, host, port, uid, pwd):
         self.sock = None
-
+        self._lock = threading.RLock()
         self.host = host
-        self.port = port
-        self.uid = uid
-        self.pwd = pwd
+        self.port = int(port)
+        self.uid = str(uid)
+        self.account, self.dev_id = _split_uid(self.uid)
+        self.pwd = str(pwd)
         self.token = None
+        self.client = {}
+        self.seq = 0
+        self.identity_id = ""
+        self.pem = 0
+        self.lang_code = 0
 
     def __del__(self):
-        try:
+        with contextlib.suppress(Exception):
             self.logout()
-        except Exception:
-            _LOGGER.exception("Error during client destruction")
+
+    def _use_pat_protocol(self) -> bool:
+        return self.port in (8811, 8821)
 
     def _reinit_socket(self):
-        """Chiude e reinizializza il socket."""
         self.close_socket()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        self._print("Nuovo socket creato.")
 
     def is_socket_connected(self) -> bool:
-        """Controlla se il socket è già connesso. Se non è connesso inizializza un nuovo socket."""
-        self._print(f"Socket file descriptor:{self.sock.fileno()}.")
+        if self.sock is None:
+            return False
         try:
-            # Controlla se il peer è valido
             self.sock.getpeername()
-
-            # Verifica errori del socket
-            err = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            if err != 0:
-                self._print(f"Socket non connesso: {err}. Reinizializzo...")
+            if self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
                 self._reinit_socket()
                 return False
-            self._print("Socket già connesso e senza errori.")
-        except OSError as e:
-            _LOGGER.debug("Socket not connected (%s). Reinitializing...", type(e).__name__)
+        except OSError:
             self._reinit_socket()
             return False
         return True
 
     def login(self):
-        self._print("Login method called.")
-        """Controlla se il socket è inizializzato e valido."""
-        if self.sock is None or self.sock.fileno() == -1:
-            self._print("Invalid or uninitialized socket, creating a new socket.")
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 60)
-
-        # Controllo se il socket è già connesso
-        self._print("Checking if the socket is already connected.")
-        if not self.is_socket_connected():
-            self._print(
-                "Socket not connected, setting timeout and attempting to connect."
-            )
+        with self._lock:
+            if self.sock is None or self.sock.fileno() == -1:
+                self._reinit_socket()
+            if self.is_socket_connected():
+                return
             self.sock.settimeout(self.timeout)
             try:
-                self._print("Attempting to connect to the server.")
                 self.sock.connect((self.host, self.port))
-                self._print("Connection successful, proceeding with login to server.")
-
-                # Preparazione dei dati di login
+                if self._use_pat_protocol():
+                    self.seq = 0
+                    self.token = (getattr(self, "identity_id", "") or "").strip() or str(uuid.uuid4())
+                    login_xml = _build_pat_login_xml(
+                        self.account,
+                        self.pwd,
+                        ident=self.token,
+                        push_en=False,
+                        pem=getattr(self, "pem", 0),
+                        lang_code=getattr(self, "lang_code", 0),
+                    )
+                    self.sock.sendall(_build_pat_frame(b"1000", 0, login_xml))
+                    resp = self._receive_pat(expected_seq=0, expected_tag=b"1000")
+                    self.client = self._select(resp, "/Root/Pat/Login") or {}
+                    err = self.client.get("Err")
+                    if err in (6, "6", "06"):
+                        _LOGGER.warning(
+                            "PAT command login returned Err=%r (commands may still work, "
+                            "but cloud push on 8821 requires the app email account and password).",
+                            err,
+                        )
+                    elif err not in (None, 0, "0", "00"):
+                        raise ClientError(f"Login error: {err}")
+                    return
                 cmd = OD()
                 cmd["Id"] = STR(self.uid)
                 cmd["Pwd"] = PWD(self.pwd)
@@ -131,101 +233,262 @@ class iAlarmMkClient:
                 cmd["DevVersion"] = None
                 cmd["DevType"] = None
                 cmd["Err"] = None
-                xpath = "/Root/Pair/Client"
-
-                # Invio dei dati al server
-                self.client = self._(xpath, cmd)
-
-                # Controllo degli errori nella risposta del server
-                if self.client["Err"]:
-                    self._print(
-                        f"Error during login to the server: {self.client['Err']}"
-                    )
-                    self.close_socket()
+                self.client = self._("/Root/Pair/Client", cmd)
+                if not isinstance(self.client, dict) or self.client.get("Err"):
                     raise ClientError("Login error")
-                self._print("Login successful.")
-
-            except TimeoutError as e:
-                _LOGGER.error("Connection timeout during login (%s).", type(e).__name__)
+            except (TimeoutError, ConnectionRefusedError, OSError) as exc:
                 self.close_socket()
-                raise ConnectionError("Connection error: timeout") from e
-
-            except ConnectionRefusedError as e:
-                _LOGGER.error("Connection refused during login (%s).", type(e).__name__)
-                self.close_socket()
-                raise ConnectionError("Connection error: connection refused") from e
-
-            except OSError as e:
-                _LOGGER.error("Network error during login (%s).", type(e).__name__)
-                self.close_socket()
-                raise ConnectionError("Connection error: network error") from e
-
-            except (ConnectionError, ClientError):
+                raise ConnectionError("Connection error during login") from exc
+            except Exception:
                 self.close_socket()
                 raise
 
-            except Exception as e:
-                _LOGGER.error("Unexpected error during login (%s).", type(e).__name__)
-                self.close_socket()
-                raise ClientError("Unexpected error during login") from e
-
     def close_socket(self):
-        """Chiude il socket in modo sicuro."""
-        if self.sock is None:
-            return
-
-        sock = self.sock
-        self.sock = None
-
-        already_closed = False
-        try:
-            already_closed = sock.fileno() == -1
-            if not already_closed:
-                sock.shutdown(socket.SHUT_RDWR)
-        except OSError as e:
-            level = logging.ERROR
-            if e.errno == errno.ENOTCONN:
-                level = logging.DEBUG
-            elif e.errno == errno.EBADF:
-                level = logging.WARNING
-            _LOGGER.log(
-                level,
-                "Error during socket shutdown (%s), errno=%s.",
-                type(e).__name__,
-                e.errno,
-            )
-        finally:
+        with self._lock:
+            sock, self.sock = self.sock, None
+            if sock is None:
+                return
             try:
-                sock.close()
-            except OSError as e:
-                level = logging.ERROR
-                if e.errno == errno.EBADF:
-                    level = logging.DEBUG if already_closed else logging.WARNING
-                _LOGGER.log(
-                    level,
-                    "Error closing socket (%s), errno=%s.",
-                    type(e).__name__,
-                    e.errno,
-                )
-            else:
-                self._print("Socket closed.")
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTCONN, errno.EBADF):
+                    _LOGGER.debug("Socket shutdown failed: %s", exc)
             finally:
+                sock.close()
                 self.token = None
 
     def logout(self):
-        self._print("Logout method called.")
-        if self.sock is None:
-            return
-
-        self._print("Logging out socket.")
         self.close_socket()
+
+    def _print(self, data, exception: Exception | None = None):
+        if exception is not None:
+            _LOGGER.error("%s: %s", data, exception, exc_info=(type(exception), exception, exception.__traceback__))
+        else:
+            _LOGGER.debug("%s", data)
+
+    def _(self, xpath, cmd, is_list=False, offset=0, l=None):
+        with self._lock:
+            if self.sock is None:
+                raise ConnectionError("Socket is not connected")
+            if offset > 0:
+                cmd["Offset"] = S32(offset)
+            root = self._create(xpath, cmd)
+            if self._use_pat_protocol():
+                dev_id_str = str(self.dev_id or "")
+                root["Root"]["DevId"] = f"STR,{len(dev_id_str.encode('utf-8'))}|{dev_id_str}"
+                xml_bytes = etree.tostring(self._convert_dict_to_xml(root), pretty_print=False)
+                self.seq = (self.seq + 1) % 10000 or 1
+                try:
+                    self.sock.sendall(_build_pat_frame(b"a106", self.seq, xml_bytes))
+                except (TimeoutError, OSError) as exc:
+                    self.safe_shutdown()
+                    raise ConnectionError("Connection error while sending data") from exc
+                resp = self._receive_pat(expected_seq=self.seq, expected_tag=b"a106")
+            else:
+                self._send(root)
+                resp = self._receive()
+            if not is_list:
+                return self._select(resp, xpath)
+            if l is None:
+                l = []
+            total = int(self._select(resp, f"{xpath}/Total") or 0)
+            ln = int(self._select(resp, f"{xpath}/Ln") or 0)
+            for i in range(ln):
+                l.append(self._select(resp, f"{xpath}/L{i}"))
+            offset += ln
+            if total > offset and ln > 0:
+                return self._(xpath, cmd, is_list, offset, l)
+            return l
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            if self.sock is None:
+                raise ConnectionError("Socket is not connected")
+            try:
+                chunk = self.sock.recv(n - len(buf))
+            except (TimeoutError, OSError) as exc:
+                self.safe_shutdown()
+                raise ConnectionError("Connection error while receiving data") from exc
+            if not chunk:
+                self.safe_shutdown()
+                raise ConnectionError("Connection closed by remote host")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _receive_pat(
+        self, expected_seq: int | None = None, expected_tag: bytes | None = None
+    ) -> dict:
+        reassembly: dict[tuple[bytes, int], tuple[int, bytearray, list[tuple[int, int]]]] = {}
+        while True:
+            head4 = self._recv_exact(4)
+            if head4 == b"%maI":
+                with contextlib.suppress(OSError):
+                    self.sock.sendall(b"%maI")
+                continue
+            if head4 != b"!paT":
+                self.safe_shutdown()
+                raise ConnectionError(f"Unexpected header prefix: {head4!r}")
+            hdr = head4 + self._recv_exact(36)
+            tag = hdr[4:8]
+            fmt = hdr[8:12]
+            try:
+                seq = int(hdr[12:16])
+                total = int(hdr[20:28])
+                offset = int(hdr[28:36])
+                chunk_len = int(hdr[36:40])
+            except ValueError as exc:
+                self.safe_shutdown()
+                raise ConnectionError(f"Malformed PAT header: {hdr!r}") from exc
+            if chunk_len < 0 or chunk_len > _MAX_PAT_PAYLOAD:
+                self.safe_shutdown()
+                raise ConnectionError(f"Invalid PAT chunk length: {chunk_len}")
+            chunk = self._recv_exact(chunk_len)
+            self._recv_exact(4)  # length trailer
+
+            try:
+                raw_payload = _pat_reassemble_chunk(
+                    reassembly, (tag, seq), total, offset, chunk
+                )
+            except ValueError as exc:
+                self.safe_shutdown()
+                raise ConnectionError(str(exc)) from exc
+            if raw_payload is None:
+                continue
+
+            if fmt != b"XMLD":
+                _LOGGER.debug(
+                    "Ignoring non-XML PAT frame tag=%s fmt=%s seq=%d", tag, fmt, seq
+                )
+                continue
+            if expected_seq is not None and seq != expected_seq:
+                _LOGGER.debug(
+                    "Skipping out-of-order PAT frame seq=%d (expected %d)",
+                    seq,
+                    expected_seq,
+                )
+                continue
+            if expected_tag is not None and tag != expected_tag:
+                _LOGGER.debug(
+                    "Skipping unexpected PAT tag=%s (expected %s)",
+                    tag,
+                    expected_tag,
+                )
+                continue
+            if not raw_payload.strip():
+                return {}
+
+            return xmltodict.parse(
+                raw_payload.decode("utf-8", errors="replace"),
+                xml_attribs=False,
+                dict_constructor=dict,
+                postprocessor=self._xmlread,
+            )
+
+    def _send(self, root):
+        xml = etree.tostring(self._convert_dict_to_xml(root), pretty_print=False)
+        self.seq += 1
+        mesg = b"@ieM%04d%04d0000%s%04d" % (len(xml), self.seq, self._xor(xml), self.seq)
+        try:
+            self.sock.sendall(mesg)
+        except (TimeoutError, OSError) as exc:
+            self.safe_shutdown()
+            raise ConnectionError("Connection error while sending data") from exc
+
+    def safe_shutdown(self):
+        self.close_socket()
+
+    def _receive(self):
+        try:
+            data = self.sock.recv(1024)
+        except (TimeoutError, OSError) as exc:
+            self.safe_shutdown()
+            raise ConnectionError("Connection error while receiving data") from exc
+        if not data:
+            self.safe_shutdown()
+            raise ConnectionError("Connection closed by remote host")
+        return xmltodict.parse(self._xor(data[16:-4]).decode(), xml_attribs=False, dict_constructor=dict, postprocessor=self._xmlread)
+
+    def _xor(self, input):
+        sz = bytearray.fromhex("0c384e4e62382d620e384e4e44382d300f382b382b0c5a6234384e304e4c372b10535a0c20432d171142444e58422c421157322a204036172056446262382b5f0c384e4e62382d620e385858082e232c0f382b382b0c5a62343830304e2e362b10545a0c3e432e1711384e625824371c1157324220402c17204c444e624c2e12")
+        buf = bytearray(input)
+        for i in range(len(buf)):
+            buf[i] ^= sz[i & 0x7F]
+        return buf
+
+    def _create(self, path, mydict=None):
+        root = {}
+        elem = root
+        parts = path.strip("/").split("/")
+        for i, key in enumerate(parts):
+            elem[key] = mydict if i == len(parts) - 1 else {}
+            elem = elem[key]
+        return root
+
+    def _select(self, mydict, path):
+        elem = mydict
+        try:
+            for part in path.strip("/").split("/"):
+                if isinstance(elem, list):
+                    elem = elem[int(part)]
+                else:
+                    elem = elem.get(part)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            return None
+        return elem
+
+    def _xmlread(self, path, key, value):
+        if not isinstance(value, str):
+            return key, value
+        try:
+            prefix, sep, raw = value.partition("|")
+            if not sep:
+                return key, value
+            kind = prefix.split(",", 1)[0]
+            if kind == "BOL":
+                value = raw == "T" if raw in ("T", "F") else value
+            elif kind == "DTA":
+                value = time.strptime(raw, "%Y.%m.%d.%H.%M.%S")
+            elif kind == "ERR":
+                value = int(raw)
+            elif kind == "GBA":
+                value = bytearray.fromhex(raw).decode()
+            elif kind == "HMA":
+                value = time.strptime(raw, "%H:%M")
+            elif kind in ("IPA", "MAC", "NEA", "NUM", "PWD", "STR"):
+                value = raw
+            elif kind in ("S32", "U32", "S64", "U64", "TYP"):
+                value = int(raw or 0)
+        except (ValueError, TypeError):
+            pass
+        return key, value
+
+    @staticmethod
+    def _convert_dict_to_xml_recurse(parent: etree.Element, dictitem: dict) -> None:
+        if isinstance(dictitem, dict):
+            for tag, child in dictitem.items():
+                if isinstance(child, list):
+                    for list_child in child:
+                        elem = etree.SubElement(parent, tag)
+                        iAlarmMkClient._convert_dict_to_xml_recurse(elem, list_child)
+                else:
+                    elem = etree.SubElement(parent, tag)
+                    iAlarmMkClient._convert_dict_to_xml_recurse(elem, child)
+        elif dictitem is not None:
+            parent.text = str(dictitem)
+
+    @staticmethod
+    def _convert_dict_to_xml(xmldict: dict):
+        root_tag = next(iter(xmldict))
+        root = etree.Element(root_tag)
+        iAlarmMkClient._convert_dict_to_xml_recurse(root, xmldict[root_tag])
+        return root
 
     def GetAlarmStatus(self):
         cmd = OD()
         cmd["DevStatus"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetAlarmStatus"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetAlarmStatus", cmd)
 
     def GetByWay(self):
         cmd = OD()
@@ -233,8 +496,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetByWay"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetByWay", cmd, True)
 
     def GetDefense(self):
         cmd = OD()
@@ -242,8 +504,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetDefense"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetDefense", cmd, True)
 
     def GetEmail(self):
         cmd = OD()
@@ -254,8 +515,7 @@ class iAlarmMkClient:
         cmd["EmailSend"] = None
         cmd["EmailRecv"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetEmail"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetEmail", cmd)
 
     def GetEvents(self):
         cmd = OD()
@@ -263,8 +523,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetEvents"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetEvents", cmd, True)
 
     def GetGprs(self):
         cmd = OD()
@@ -272,8 +531,7 @@ class iAlarmMkClient:
         cmd["User"] = None
         cmd["Pwd"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetGprs"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetGprs", cmd)
 
     def GetLog(self):
         cmd = OD()
@@ -281,8 +539,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetLog"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetLog", cmd, True)
 
     def GetNet(self):
         cmd = OD()
@@ -295,8 +552,7 @@ class iAlarmMkClient:
         cmd["Dns1"] = None
         cmd["Dns2"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetNet"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetNet", cmd)
 
     def GetOverlapZone(self):
         cmd = OD()
@@ -304,8 +560,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetOverlapZone"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetOverlapZone", cmd, True)
 
     def GetPairServ(self):
         cmd = OD()
@@ -314,8 +569,7 @@ class iAlarmMkClient:
         cmd["Id"] = None
         cmd["Pwd"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetPairServ"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetPairServ", cmd)
 
     def GetPhone(self):
         cmd = OD()
@@ -324,8 +578,7 @@ class iAlarmMkClient:
         cmd["Ln"] = None
         cmd["RepeatCnt"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetPhone"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetPhone", cmd, True)
 
     def GetRemote(self):
         cmd = OD()
@@ -333,8 +586,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetRemote"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetRemote", cmd, True)
 
     def GetRfid(self):
         cmd = OD()
@@ -342,8 +594,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetRfid"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetRfid", cmd, True)
 
     def GetRfidType(self):
         cmd = OD()
@@ -351,8 +602,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetRfidType"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetRfidType", cmd, True)
 
     def GetSendby(self, cid):
         cmd = OD()
@@ -362,8 +612,7 @@ class iAlarmMkClient:
         cmd["Sms"] = None
         cmd["Email"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetSendby"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetSendby", cmd)
 
     def GetSensor(self):
         cmd = OD()
@@ -371,8 +620,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetSensor"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetSensor", cmd, True)
 
     def GetServ(self):
         cmd = OD()
@@ -383,8 +631,7 @@ class iAlarmMkClient:
         cmd["Pwd"] = None
         cmd["Cnt"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetServ"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetServ", cmd)
 
     def GetSwitch(self):
         cmd = OD()
@@ -392,8 +639,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetSwitch"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetSwitch", cmd, True)
 
     def GetSwitchInfo(self):
         cmd = OD()
@@ -401,8 +647,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetSwitchInfo"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetSwitchInfo", cmd, True)
 
     def GetSys(self):
         cmd = OD()
@@ -419,8 +664,7 @@ class iAlarmMkClient:
         cmd["BreakCheck"] = None
         cmd["AlarmLimit"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetSys"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetSys", cmd)
 
     def GetTel(self):
         cmd = OD()
@@ -431,8 +675,13 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetTel"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetTel", cmd, True)
+
+    def GetTemperature(self):
+        cmd = OD()
+        cmd["Temperature"] = None
+        cmd["Err"] = None
+        return self._("/Root/Host/GetTemperature", cmd)
 
     def GetTime(self):
         cmd = OD()
@@ -442,8 +691,7 @@ class iAlarmMkClient:
         cmd["Time"] = None
         cmd["Dst"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetTime"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetTime", cmd)
 
     def GetVoiceType(self):
         cmd = OD()
@@ -451,8 +699,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetVoiceType"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetVoiceType", cmd, True)
 
     def GetZone(self):
         cmd = OD()
@@ -460,8 +707,7 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetZone"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetZone", cmd, True)
 
     def GetZoneType(self):
         cmd = OD()
@@ -469,27 +715,23 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetZoneType"
-        return self._(xpath, cmd, True)
+        return self._("/Root/Host/GetZoneType", cmd, True)
 
     def WlsStudy(self):
         cmd = OD()
         cmd["Err"] = None
-        xpath = "/Root/Host/WlsStudy"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/WlsStudy", cmd)
 
     def ConfigWlWaring(self):
         cmd = OD()
         cmd["Err"] = None
-        xpath = "/Root/Host/ConfigWlWaring"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/ConfigWlWaring", cmd)
 
     def FskStudy(self, en):
         cmd = OD()
         cmd["Study"] = BOL(en)
         cmd["Err"] = None
-        xpath = "/Root/Host/FskStudy"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/FskStudy", cmd)
 
     def GetWlsStatus(self, num):
         cmd = OD()
@@ -498,15 +740,13 @@ class iAlarmMkClient:
         cmd["Tamp"] = None
         cmd["Status"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetWlsStatus"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetWlsStatus", cmd)
 
     def DelWlsDev(self, num):
         cmd = OD()
         cmd["Num"] = S32(num)
         cmd["Err"] = None
-        xpath = "/Root/Host/DelWlsDev"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/DelWlsDev", cmd)
 
     def WlsSave(self, typ, num, code):
         cmd = OD()
@@ -514,8 +754,7 @@ class iAlarmMkClient:
         cmd["Num"] = S32(num, 1)
         cmd["Code"] = STR(code)
         cmd["Err"] = None
-        xpath = "/Root/Host/WlsSave"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/WlsSave", cmd)
 
     def GetWlsList(self):
         cmd = OD()
@@ -523,46 +762,38 @@ class iAlarmMkClient:
         cmd["Offset"] = S32(0)
         cmd["Ln"] = None
         cmd["Err"] = None
-        xpath = "/Root/Host/GetWlsList"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/GetWlsList", cmd, True)
 
     def SwScan(self):
         cmd = OD()
         cmd["Err"] = None
-        xpath = "/Root/Host/SwScan"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SwScan", cmd)
 
     def Reset(self, ret):
         cmd = OD()
         cmd["Ret"] = BOL(ret)
         cmd["Err"] = None
-        xpath = "/Root/Host/Reset"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/Reset", cmd)
 
     def OpSwitch(self, pos, en):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
         cmd["En"] = BOL(en)
         cmd["Err"] = None
-        xpath = "/Root/Host/OpSwitch"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/OpSwitch", cmd)
 
     def SetAlarmStatus(self, status):
         cmd = OD()
-        cmd["DevStatus"] = TYP(
-            status, ["ARM", "DISARM", "STAY", "CLEAR", "", "", "", "", "PARTIAL"]
-        )
+        cmd["DevStatus"] = TYP(status, ["ARM", "DISARM", "STAY", "CLEAR", "", "", "", "", "PARTIAL"])
         cmd["Err"] = None
-        xpath = "/Root/Host/SetAlarmStatus"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetAlarmStatus", cmd)
 
     def SetByWay(self, pos, en):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
         cmd["En"] = BOL(en)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetByWay"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetByWay", cmd)
 
     def SetDefense(self, pos, hmdef="00:00", hmundef="00:00"):
         cmd = OD()
@@ -570,8 +801,7 @@ class iAlarmMkClient:
         cmd["Def"] = STR(hmdef)
         cmd["Undef"] = STR(hmundef)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetDefense"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetDefense", cmd)
 
     def SetEmail(self, ip, port, user, pwd, emailsend, emailrecv):
         cmd = OD()
@@ -582,8 +812,7 @@ class iAlarmMkClient:
         cmd["EmailSend"] = STR(emailsend)
         cmd["EmailRecv"] = STR(emailrecv)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetEmail"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetEmail", cmd)
 
     def SetGprs(self, apn, user, pwd):
         cmd = OD()
@@ -591,8 +820,7 @@ class iAlarmMkClient:
         cmd["User"] = STR(user)
         cmd["Pwd"] = PWD(pwd)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetGprs"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetGprs", cmd)
 
     def SetNet(self, mac, name, ip, gate, subnet, dns1, dns2):
         cmd = OD()
@@ -604,18 +832,16 @@ class iAlarmMkClient:
         cmd["Dns1"] = IPA(dns1)
         cmd["Dns2"] = IPA(dns2)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetNet"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetNet", cmd)
 
     def SetOverlapZone(self, pos, zone1, zone2, time):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
-        cmd["Zone1"] = S32(pos, 1)
-        cmd["Zone1"] = S32(pos, 1)
-        cmd["Time"] = S32(pos, 1)
+        cmd["Zone1"] = S32(zone1, 1)
+        cmd["Zone2"] = S32(zone2, 1)
+        cmd["Time"] = S32(time, 1)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetOverlapZone"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetOverlapZone", cmd)
 
     def SetPairServ(self, ip, port, uid, pwd):
         cmd = OD()
@@ -624,8 +850,7 @@ class iAlarmMkClient:
         cmd["Id"] = STR(uid)
         cmd["Pwd"] = PWD(pwd)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetPairServ"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetPairServ", cmd)
 
     def SetPhone(self, pos, num):
         cmd = OD()
@@ -633,26 +858,23 @@ class iAlarmMkClient:
         cmd["Pos"] = S32(pos, 1)
         cmd["Num"] = STR(num)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetPhone"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetPhone", cmd)
 
     def SetRfid(self, pos, code, typ, msg):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
-        cmd["Type"] = S32(typ, ["NO", "DS", "HS", "DM", "HM", "DC"])
+        cmd["Type"] = TYP(typ, ["NO", "DS", "HS", "DM", "HM", "DC"])
         cmd["Code"] = STR(code)
         cmd["Msg"] = STR(msg)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetRfid"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetRfid", cmd)
 
     def SetRemote(self, pos, code):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
         cmd["Code"] = STR(code)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetRemote"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetRemote", cmd)
 
     def SetSendby(self, cid, tel, voice, sms, email):
         cmd = OD()
@@ -662,16 +884,14 @@ class iAlarmMkClient:
         cmd["Sms"] = BOL(sms)
         cmd["Email"] = BOL(email)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetSendby"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetSendby", cmd)
 
     def SetSensor(self, pos, code):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
         cmd["Code"] = STR(code)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetSensor"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetSensor", cmd)
 
     def SetServ(self, en, ip, port, name, pwd, cnt):
         cmd = OD()
@@ -682,42 +902,25 @@ class iAlarmMkClient:
         cmd["Pwd"] = PWD(pwd)
         cmd["Cnt"] = S32(cnt, 1)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetServ"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetServ", cmd)
 
     def SetSwitch(self, pos, code):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
         cmd["Code"] = STR(code)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetSwitch"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetSwitch", cmd)
 
     def SetSwitchInfo(self, pos, name, hmopen="00:00", hmclose="00:00"):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
-        cmd["Name"] = STR(name[:7].encode("hex"))
+        cmd["Name"] = STR(name[:7].encode("utf-8").hex())
         cmd["Open"] = STR(hmopen)
         cmd["Close"] = STR(hmclose)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetSwitchInfo"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetSwitchInfo", cmd)
 
-    def SetSys(
-        self,
-        indelay,
-        outdelay,
-        alarmtime,
-        wlloss,
-        acloss,
-        comloss,
-        armvoice,
-        armreport,
-        forcearm,
-        doorcheck,
-        breakcheck,
-        alarmlimit,
-    ):
+    def SetSys(self, indelay, outdelay, alarmtime, wlloss, acloss, comloss, armvoice, armreport, forcearm, doorcheck, breakcheck, alarmlimit):
         cmd = OD()
         cmd["InDelay"] = S32(indelay, 1)
         cmd["OutDelay"] = S32(outdelay, 1)
@@ -732,8 +935,7 @@ class iAlarmMkClient:
         cmd["BreakCheck"] = BOL(breakcheck)
         cmd["AlarmLimit"] = BOL(alarmlimit)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetSys"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetSys", cmd)
 
     def SetTel(self, en, code, cnt):
         cmd = OD()
@@ -742,8 +944,7 @@ class iAlarmMkClient:
         cmd["Code"] = int(code)
         cmd["Cnt"] = S32(cnt, 1)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetTel"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetTel", cmd)
 
     def SetTime(self, en, name, typ, time, dst):
         cmd = OD()
@@ -753,233 +954,21 @@ class iAlarmMkClient:
         cmd["Time"] = DTA(time)
         cmd["Dst"] = BOL(dst)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetTime"
-        return self._(xpath, cmd)
+        return self._("/Root/Host/SetTime", cmd)
 
     def SetZone(self, pos, typ, voice, name, bell):
         cmd = OD()
         cmd["Pos"] = S32(pos, 1)
-        cmd["Type"] = TYP(
-            typ, ["NO", "DE", "SI", "IN", "FO", "HO24", "FI", "KE", "GAS", "WT"]
-        )
+        cmd["Type"] = TYP(typ, ["NO", "DE", "SI", "IN", "FO", "HO24", "FI", "KE", "GAS", "WT"])
         cmd["Voice"] = TYP(voice, ["CX", "MC", "NO"])
         cmd["Name"] = STR(name)
         cmd["Bell"] = BOL(bell)
         cmd["Err"] = None
-        xpath = "/Root/Host/SetZone"
-        return self._(xpath, cmd)
-
-    def _print(self, data, exception: Exception | None = None):
-        if exception is not None:
-            _LOGGER.error(
-                "%s: %s",
-                data,
-                exception,
-                exc_info=(
-                    type(exception),
-                    exception,
-                    exception.__traceback__,
-                ),
-            )
-        else:
-            _LOGGER.debug("%s", data)
-
-    def _(self, xpath, cmd, is_list=False, offset=0, l=None):
-        if offset > 0:
-            cmd["Offset"] = S32(offset)
-        root = self._create(xpath, cmd)
-        self._send(root)
-        resp = self._receive()
-        # self._print(f"*** response: \n{resp}\n**********")
-        if is_list == False:
-            return self._select(resp, xpath)
-        if l is None:
-            l = []
-        total = self._select(resp, "%s/Total" % xpath)
-        ln = self._select(resp, "%s/Ln" % xpath)
-        for i in list(range(ln)):
-            l.append(self._select(resp, "%s/L%d" % (xpath, i)))
-        offset += ln
-        if total > offset:
-            self._(xpath, cmd, is_list, offset, l)
-        return l
-
-    def _send(self, root):
-        xml: str = etree.tostring(
-            self._convert_dict_to_xml(root),
-            pretty_print=False,
-        )
-        self.seq += 1
-        mesg = b"@ieM%04d%04d0000%s%04d" % (
-            len(xml),
-            self.seq,
-            self._xor(xml),
-            self.seq,
-        )
-
-        try:
-            self.sock.sendall(mesg)
-        except TimeoutError as e:
-            self.safe_shutdown()
-            raise ConnectionError("Connection timed out while sending data.") from e
-        except OSError as e:
-            self.safe_shutdown()
-            raise ConnectionError(f"Connection error while sending data: {e}") from e
-
-    def safe_shutdown(self):
-        """Chiude il socket in modo sicuro."""
-        self._print("Safe shutdown richiesto.")
-        self.close_socket()
-
-    def _receive(self):
-        try:
-            data = self.sock.recv(1024)
-        except TimeoutError as e:
-            self.safe_shutdown()
-            raise ConnectionError("Connection timed out.") from e
-        except OSError as e:
-            self.safe_shutdown()
-            raise ConnectionError(f"Connection error while receiving data: {e}") from e
-
-        if data == b"":
-            self.safe_shutdown()
-            raise ConnectionError("Connection error: Connection closed by remote host.")
-
-        self._print(
-            f"Data received: length={len(data)}, "
-            f"header={data[:16]!r}, trailer={data[-4:]!r}"
-        )
-
-        return xmltodict.parse(
-            self._xor(data[16:-4]).decode(),
-            xml_attribs=False,
-            dict_constructor=dict,
-            postprocessor=self._xmlread,
-        )
-
-    def _xor(self, input):
-        sz = bytearray.fromhex(
-            "0c384e4e62382d620e384e4e44382d300f382b382b0c5a6234384e304e4c372b10535a0c20432d171142444e58422c421157322a204036172056446262382b5f0c384e4e62382d620e385858082e232c0f382b382b0c5a62343830304e2e362b10545a0c3e432e1711384e625824371c1157324220402c17204c444e624c2e12"
-        )
-        buf = bytearray(input)
-        for i in range(len(input)):
-            ki = i & 0x7F
-            buf[i] = buf[i] ^ sz[ki]
-        return buf
-
-    def _create(self, path, mydict={}):
-        root = {}
-        elem = root
-        try:
-            plist = path.strip("/").split("/")
-            k = len(plist) - 1
-            for i, j in enumerate(plist):
-                elem[j] = {}
-                if i == k:
-                    elem[j] = mydict
-                elem = elem.get(j)
-        except:
-            pass
-        return root
-
-    def _select(self, mydict, path):
-        elem = mydict
-        try:
-            for i in path.strip("/").split("/"):
-                try:
-                    i = int(i)
-                    elem = elem[i]
-                except ValueError:
-                    elem = elem.get(i)
-        except:
-            pass
-        return elem
-
-    def _xmlread(self, path, key, value):
-        try:
-            input = value
-            BOL = re.compile(r"BOL\|([FT])")
-            DTA = re.compile(r"DTA(,\d+)*\|(\d{4}\.\d{2}.\d{2}.\d{2}.\d{2}.\d{2})")
-            ERR = re.compile(r"ERR\|(\d{2})")
-            GBA = re.compile(r"GBA,(\d+)\|([0-9A-F]*)")
-            HMA = re.compile(r"HMA,(\d+)\|(\d{2}:\d{2})")
-            IPA = re.compile(r"IPA,(\d+)\|(([0-2]?\d{0,2}\.){3}([0-2]?\d{0,2}))")
-            MAC = re.compile(r"MAC,(\d+)\|(([0-9A-F]{2}[:-]){5}([0-9A-F]{2}))")
-            NEA = re.compile(r"NEA,(\d+)\|([0-9A-F]+)")
-            NUM = re.compile(r"NUM,(\d+),(\d+)\|(\d*)")
-            PWD = re.compile(r"PWD,(\d+)\|(.*)")
-            S32 = re.compile(r"S32,(\d+),(\d+)\|(\d*)")
-            STR = re.compile(r"STR,(\d+)\|(.*)")
-            TYP = re.compile(r"TYP,(\w+)\|(\d+)")
-            if BOL.match(input):
-                bol = BOL.search(input).groups()[0]
-                if bol == "T":
-                    value = True
-                if bol == "F":
-                    value = False
-            elif DTA.match(input):
-                dta = DTA.search(input).groups()[1]
-                value = time.strptime(dta, "%Y.%m.%d.%H.%M.%S")
-            elif ERR.match(input):
-                value = int(ERR.search(input).groups()[0])
-            elif GBA.match(input):
-                value = bytearray.fromhex(GBA.search(input).groups()[1]).decode()
-            elif HMA.match(input):
-                hma = HMA.search(input).groups()[1]
-                value = time.strptime(hma, "%H:%M")
-            elif IPA.match(input):
-                value = str(IPA.search(input).groups()[1])
-            elif MAC.match(input):
-                value = str(MAC.search(input).groups()[1])
-            elif NEA.match(input):
-                value = str(NEA.search(input).groups()[1])
-            elif NUM.match(input):
-                value = str(NUM.search(input).groups()[2])
-            elif PWD.match(input):
-                value = str(PWD.search(input).groups()[1])
-            elif S32.match(input):
-                value = int(S32.search(input).groups()[2])
-            elif STR.match(input):
-                value = str(STR.search(input).groups()[1])
-            elif TYP.match(input):
-                value = int(TYP.search(input).groups()[1])
-            else:
-                raise ResponseError(f"Unknown data type {format(input)}")
-            return key, value
-        except (ValueError, TypeError):
-            return key, value
-
-    @staticmethod
-    def _convert_dict_to_xml_recurse(parent: etree.Element, dictitem: dict) -> None:
-        assert not isinstance(dictitem, type([]))
-
-        if isinstance(dictitem, dict):
-            for tag, child in dictitem.items():
-                if isinstance(child, type([])):
-                    # iterate through the array and convert
-                    for list_child in child:
-                        elem: etree.Element = etree.Element(tag)
-                        parent.append(elem)
-                        iAlarmMkClient._convert_dict_to_xml_recurse(elem, list_child)
-                else:
-                    elem = etree.Element(tag)
-                    parent.append(elem)
-                    iAlarmMkClient._convert_dict_to_xml_recurse(elem, child)
-        elif dictitem is not None:
-            # None Element should be written without "None" value
-            parent.text = str(dictitem)
-
-    @staticmethod
-    def _convert_dict_to_xml(xmldict: dict):
-        # Converts a dictionary to an XML ElementTree Element
-        root_tag = list(xmldict.keys())[0]
-        root: etree.Element = etree.Element(root_tag)
-        iAlarmMkClient._convert_dict_to_xml_recurse(root, xmldict[root_tag])
-        return root
+        return self._("/Root/Host/SetZone", cmd)
 
 
 class iAlarmMkPushClient(asyncio.Protocol, iAlarmMkClient):
-    """Client per connessione push."""
+    """Asynchronous alarm push client."""
 
     daemon = True
     keepalive = 60
@@ -994,330 +983,342 @@ class iAlarmMkPushClient(asyncio.Protocol, iAlarmMkClient):
         loop,
         on_con_lost,
         keepalive_callback=None,
+        pwd=None,
+        identity_id: str = "",
+        pem: int = 0,
+        lang_code: int = 0,
     ):
-        """Inizializza il client push."""
         if not callable(handler):
             raise TypeError("handler is not a function")
         self.keepalive_callback = keepalive_callback
         self.host = host
-        self.port = port
+        self.port = int(port)
+        self.uid = str(uid)
+        self.account, self.dev_id = _split_uid(self.uid)
         self.handler = handler
+        self.pwd = pwd
+        self.identity_id = identity_id
+        self.pem = pem
+        self.lang_code = lang_code
         cmd = OD()
         cmd["Id"] = STR(uid)
         cmd["Err"] = None
-        xpath = "/Root/Pair/Push"
-        self.mesg = self._create(xpath, cmd)
+        self.mesg = self._create("/Root/Pair/Push", cmd)
         self.loop = loop
         self.on_con_lost = on_con_lost
         self.transport: asyncio.transports.Transport | None = None
         self._keepalive_task = None
         self._task_cancelled = False
         self.last_keeplive_ts = 0.0
+        self._last_rx = time.monotonic()
+        self._pat_buf = bytearray()
+        self._pat_reassembly: dict[
+            tuple[bytes, int], tuple[int, bytearray, list[tuple[int, int]]]
+        ] = {}
 
-    def connection_made(self, transport: asyncio.transports.Transport) -> None:
-        """Connessione push all'allarme."""
-        self._print("iAlarmMkPushClient.connection_made")
+    def _use_pat_protocol(self) -> bool:
+        return self.port in (8811, 8821)
+
+    def connection_made(self, transport):
         self.transport = transport
+        self._last_rx = time.monotonic()
         self.handle_write()
         self.handle_connect()
 
-    def data_received(self, data: bytes) -> None:
-        """Receive push data and handle protocol errors safely."""
-        self._print(f"iAlarmMkPushClient.data_received: {len(data)} (len data)")
-
+    def data_received(self, data: bytes):
+        self._last_rx = time.monotonic()
         try:
             self.handle_read(data)
-
-        except PushClientError as err:
-            _LOGGER.warning(
-                "Push subscription rejected: %s",
-                err,
-            )
+        except PushClientError as exc:
+            _LOGGER.warning("Push subscription rejected: %s", exc)
             self._close()
-
         except Exception:
-            _LOGGER.exception("Unexpected error while processing push data.")
+            _LOGGER.exception("Unexpected error while processing push data")
             self._close()
 
     def connection_lost(self, exc):
-        """Connessione push all'allarme persa."""
-        if exc is None:
-            _LOGGER.info("Push connection closed.")
-        else:
-            _LOGGER.warning(
-                "Push connection lost: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        if hasattr(self, "_keepalive_task") and self._keepalive_task is not None:
-            self._keepalive_task.cancel()
-            self._keepalive_task = None
-        self._close()
+        if exc is not None:
+            _LOGGER.warning("Push connection lost: %s: %s", type(exc).__name__, exc)
+        self.handle_stop_connect()
 
     def __del__(self):
-        """Libera il garbage."""
-        with contextlib.suppress(AttributeError):
+        with contextlib.suppress(Exception):
             self._close()
 
     def readable(self):
-        """Client è sempre pronto a ricevere dati."""
         return True
 
     def writable(self):
-        """Il client può scrivere qualcosa solo se self.mesg è pronto."""
-        if self.mesg is not None:
-            return True
-        return False
+        return self.mesg is not None
 
     def start_keepalive(self):
-        """Avvia il keepalive asincrono in modo sicuro (un solo task)."""
-
-        async def keepalive_loop(task_name: str):
+        async def keepalive_loop(task_name):
             try:
-                while True:
-                    # Controlla se il task è stato cancellato
-                    if self._task_cancelled:
-                        _LOGGER.debug("[%s] Task cancelled. Exit loop.", task_name)
-                        break
+                while not self._task_cancelled:
                     await asyncio.sleep(self.keepalive)
                     if self.transport is None or self.transport.is_closing():
-                        self._print(
-                            f"[{task_name}] Transport closed, stop keepalive task."
-                        )
+                        break
+                    if time.monotonic() - self._last_rx > 2.5 * self.keepalive:
+                        _LOGGER.warning("Push connection silent, reconnecting.")
+                        self._close()
                         break
                     await self._keepalive()
-                    self._print(f"[{task_name}] Keepalive sent.")
             except asyncio.CancelledError:
-                self._print(f"[{task_name}] Keepalive task cancelled.")
                 raise
 
-        # Se esiste già un task, cancelliamolo prima di crearne uno nuovo
-        if hasattr(self, "_keepalive_task") and self._keepalive_task is not None:
-            old_task = self._keepalive_task
-            if not old_task.done():
-                old_task.cancel()
-                self._print(f"[{old_task.get_name()}] Old keepalive task cancelled.")
+        if self._keepalive_task is not None:
+            self._keepalive_task.cancel()
             self._keepalive_task = None
-
-        # Creiamo il nuovo task
         if not self._task_cancelled:
-            task_name = (
-                f"{IALARMMK_P2P_PREFIX_TASK_NAME}KEEP_{random.randint(100, 999)}"
-            )
-            self._keepalive_task = self.loop.create_task(
-                keepalive_loop(task_name), name=task_name
-            )
-            self._print(
-                f"[{task_name}] New keepalive task started (interval: {self.keepalive}s)."
-            )
+            task_name = f"{IALARMMK_P2P_PREFIX_TASK_NAME}KEEP{random.randint(100, 999)}"
+            self._keepalive_task = self.loop.create_task(keepalive_loop(task_name), name=task_name)
 
     def handle_connect(self):
-        """Avvia il keepalive asincrono usando il loop di asyncio."""
-        self._print("iAlarmMkPushClient.handle_connect: scheduling keepalive task.")
         self.start_keepalive()
 
     def handle_stop_connect(self):
-        """Ferma il keepalive asincrono usando il loop di asyncio."""
-        self._print("iAlarmMkPushClient.handle_stop_connect: stop keepalive task.")
-        if hasattr(self, "_keepalive_task") and self._keepalive_task is not None:
+        self._task_cancelled = True
+        if self._keepalive_task is not None:
             self._keepalive_task.cancel()
             self._keepalive_task = None
+        self._pat_buf.clear()
+        self._pat_reassembly.clear()
         self._close()
-        self._task_cancelled = True
 
     def handle_error(self):
-        """Gestione per errore."""
         self._close()
-        raise
+        raise ResponseError("Push client error")
+
+    def _record_keepalive(self):
+        self.last_keeplive_ts = time.time()
+        if self.keepalive_callback is not None:
+            try:
+                self.keepalive_callback(self.last_keeplive_ts)
+            except Exception:
+                _LOGGER.exception("Error notifying keepalive callback")
+
+    def _handle_pat_stream(self, data: bytes):
+        self._pat_buf.extend(data)
+        while len(self._pat_buf) >= 4:
+            head = bytes(self._pat_buf[:4])
+            if head == b"%maI":
+                del self._pat_buf[:4]
+                _LOGGER.debug("PAT keepalive RX")
+                self._record_keepalive()
+                continue
+            if head != b"!paT":
+                self._pat_buf.clear()
+                self._close()
+                raise ResponseError(f"Unrecognized header: {head!r}")
+            if len(self._pat_buf) < 40:
+                break
+            hdr = bytes(self._pat_buf[:40])
+            tag = hdr[4:8]
+            fmt = hdr[8:12]
+            try:
+                seq = int(hdr[12:16])
+                total = int(hdr[20:28])
+                offset = int(hdr[28:36])
+                chunk_len = int(hdr[36:40])
+            except ValueError as exc:
+                self._pat_buf.clear()
+                self._close()
+                raise ResponseError(f"Malformed PAT header: {hdr!r}") from exc
+            if (
+                chunk_len < 0
+                or chunk_len > _MAX_PAT_PAYLOAD
+                or total < 0
+                or total > _MAX_PAT_PAYLOAD
+            ):
+                self._pat_buf.clear()
+                self._close()
+                raise ResponseError(
+                    f"Invalid PAT frame sizes: total={total}, chunk_len={chunk_len}"
+                )
+            frame_len = 40 + chunk_len + 4
+            if len(self._pat_buf) < frame_len:
+                break
+            chunk = bytes(self._pat_buf[40:40 + chunk_len])
+            del self._pat_buf[:frame_len]
+
+            try:
+                raw_payload = _pat_reassemble_chunk(
+                    self._pat_reassembly, (tag, seq), total, offset, chunk
+                )
+            except ValueError as exc:
+                self._pat_buf.clear()
+                self._close()
+                raise ResponseError(str(exc)) from exc
+            if raw_payload is None:
+                continue
+
+            if fmt != b"XMLD":
+                _LOGGER.debug("Skipping non-XML push frame tag=%s fmt=%s", tag, fmt)
+                continue
+            if not raw_payload.strip():
+                continue
+
+            xml_text = raw_payload.decode("utf-8", errors="replace")
+            try:
+                resp = xmltodict.parse(
+                    xml_text,
+                    xml_attribs=False,
+                    dict_constructor=dict,
+                    postprocessor=self._xmlread,
+                )
+            except Exception as exc:
+                _LOGGER.warning("Skipping malformed push XML frame tag=%s: %s", tag, exc)
+                continue
+
+            login_resp = self._select(resp, "/Root/Pat/Login")
+            if isinstance(login_resp, dict):
+                self.push = login_resp
+                err = login_resp.get("Err")
+                if err in (6, "6", "06"):
+                    self._close()
+                    raise PushClientError(
+                        f"PAT push login rejected (Err={err!r}): cloud push requires "
+                        "the app email account and password (e.g. 'email@example.com|DEV_ID'), "
+                        "not a panel serial alone; check credentials."
+                    )
+                if err not in (None, 0, "0", "00"):
+                    self._close()
+                    raise PushClientError(f"PAT push login error: {err!r}")
+                _LOGGER.info(
+                    "PAT push login acknowledged (err=%s, UserDbId=%s, AreaId=%s, Version=%s)",
+                    err,
+                    login_resp.get("UserDbId"),
+                    login_resp.get("AreaId"),
+                    login_resp.get("Version"),
+                )
+                self._record_keepalive()
+                continue
+
+            info_push = self._select(resp, "/Root/Pat/InfoPush")
+            if isinstance(info_push, dict):
+                alarm_time = info_push.get("AlarmTime", "")
+                if isinstance(alarm_time, time.struct_time):
+                    alarm_time = time.strftime("%Y-%m-%d %H:%M:%S", alarm_time)
+                alarm_id = str(info_push.get("AlarmId") or "").strip()
+                event = {
+                    "Name": info_push.get("Alias", ""),
+                    "DevId": info_push.get("DevId", ""),
+                    "Aid": info_push.get("AreaId", 0),
+                    "Cid": info_push.get("AlarmEvent", 0),
+                    "Content": info_push.get("AlarmCodeName", ""),
+                    "ZoneName": info_push.get("ZoneName", ""),
+                    "Zone": info_push.get("Zone", 0),
+                    "AlarmId": alarm_id,
+                    "AlarmTime": alarm_time,
+                    "AlarmTimeUtc": _parse_pat_alarm_time_utc(alarm_time),
+                    "Err": 0,
+                }
+                self._record_keepalive()
+                self.handler(event)
 
     def handle_read(self, data):
-        """Ricezione dei dati da allarme."""
         try:
-            if type(data) == str:
+            if isinstance(data, str):
                 data = data.encode()
-            head = data[0:4]
-
-            # Logging dell'header e della lunghezza dei dati ricevuti
-            self._print(
-                f"iAlarmMkPushClient.handle_read: (Header: {head}, Data Length: {len(data)})"
-            )
-
-            resp = None
-
+            if self._use_pat_protocol():
+                self._handle_pat_stream(data)
+                return
+            head = data[:4]
             if head == b"%maI":
-                self._print(
-                    "iAlarmMkPushClient.handle_read: keepalive message received."
-                )
-
-                self.last_keeplive_ts = time.time()
-
-                if self.keepalive_callback is not None:
-                    try:
-                        self.keepalive_callback(self.last_keeplive_ts)
-                    except Exception:
-                        _LOGGER.exception("Error notifying keepalive callback")
-
+                self._record_keepalive()
                 self.start_keepalive()
-
-            elif head == b"@ieM":
-                self._print("iAlarmMkPushClient.handle_read: pairing message received.")
-                xpath = "/Root/Pair/Push"
-                resp = xmltodict.parse(
-                    self._xor(data[16:-4]).decode(),
-                    xml_attribs=False,
-                    dict_constructor=dict,
-                    postprocessor=self._xmlread,
-                )
-                self.push = self._select(resp, xpath)
-                if self.push:
-                    self._print(
-                        f"iAlarmMkPushClient.handle_read: (pairing information:{self.push})"
-                    )
-                    err = self._select(resp, f"{xpath}/Err")
-                    if err:
-                        self._print(
-                            "iAlarmMkPushClient.handle_read: Pairing error detected, closing connection."
-                        )
-                        self._close()
-                        raise PushClientError("Push subscription error.")
+            elif head in (b"@ieM", b"@alA", b"!lmX"):
+                raw = data[16:-4] if head == b"!lmX" else self._xor(data[16:-4])
+                resp = xmltodict.parse(raw, xml_attribs=False, dict_constructor=dict, postprocessor=self._xmlread)
+                if head == b"@ieM":
+                    self.push = self._select(resp, "/Root/Pair/Push")
+                    if self.push:
+                        if self._select(resp, "/Root/Pair/Push/Err"):
+                            self._close()
+                            raise PushClientError("Push subscription error")
+                        self._record_keepalive()
                     else:
-                        self._print(
-                            "iAlarmMkPushClient.handle_read: Device successfully paired."
-                        )
-                        self.last_keeplive_ts = time.time()
-
-                        if self.keepalive_callback is not None:
-                            try:
-                                self.keepalive_callback(self.last_keeplive_ts)
-                            except Exception:
-                                _LOGGER.exception(
-                                    "Failed to notify successful push pairing."
-                                )
+                        self.handler(self._select(resp, "/Root/Host/Alarm"))
                 else:
-                    self._print(
-                        "iAlarmMkPushClient.handle_read: No pairing information found."
-                    )
-                    xpath = "/Root/Host/Alarm"
-                    self._print(
-                        f"iAlarmMkPushClient.handle_read: (Set handler: Processed Response: {resp}, xpath: {xpath})"
-                    )
-                    self.handler(self._select(resp, xpath))
-
-            elif head == b"@alA":
-                self._print("iAlarmMkPushClient.handle_read: Alarm message received.")
-                xpath = "/Root/Host/Alarm"
-                resp = xmltodict.parse(
-                    self._xor(data[16:-4]).decode(),
-                    xml_attribs=False,
-                    dict_constructor=dict,
-                    postprocessor=self._xmlread,
-                )
-                self._print(
-                    f"iAlarmMkPushClient.handle_read: (Set handler: Processed Response: {resp}, xpath: {xpath})"
-                )
-                self.handler(self._select(resp, xpath))
-
-            elif head == b"!lmX":
-                self._print(
-                    "iAlarmMkPushClient.handle_read: Alternate alarm message received."
-                )
-                xpath = "/Root/Host/Alarm"
-                resp = xmltodict.parse(
-                    data[16:-4],
-                    xml_attribs=False,
-                    dict_constructor=dict,
-                    postprocessor=self._xmlread,
-                )
-                self._print(
-                    f"iAlarmMkPushClient.handle_read: (Set handler: Processed Response: {resp}, xpath: {xpath})"
-                )
-                self.handler(self._select(resp, xpath))
-
+                    self.handler(self._select(resp, "/Root/Host/Alarm"))
             else:
-                self._print(
-                    f"iAlarmMkPushClient.handle_read: Unrecognized header: {head}, closing connection."
-                )
                 self._close()
-                raise ResponseError("Response error")
-
-        except Exception as e:
-            self._print(f"iAlarmMkPushClient.handle_read: Error: {e!s}", e)
+                raise ResponseError(f"Unrecognized header: {head!r}")
+        except Exception as exc:
+            self._print("Push read failed", exc)
             raise
 
     def handle_write(self):
-        """Invio dei messaggi."""
-        self._print(f"iAlarmMkPushClient.handle_write: (mesg: {self.mesg})")
         if self.transport is None:
-            self._print(
-                "iAlarmMkPushClient.handle_write: Transport not ready, cannot send message."
+            return
+        if self._use_pat_protocol():
+            if self.pwd is None:
+                self._close()
+                raise PushClientError("Missing PAT push credentials")
+            if self.account == self.dev_id:
+                _LOGGER.warning(
+                    "PAT push account %r matches DevId (no 'email|dev_id' split); "
+                    "cloud push on 8821 requires the app email account.",
+                    self.account,
+                )
+            push_ident = (self.identity_id or "").strip() or str(uuid.uuid4())
+            login_xml = _build_pat_login_xml(
+                self.account,
+                self.pwd,
+                ident=push_ident,
+                push_en=True,
+                pem=self.pem,
+                lang_code=self.lang_code,
             )
+            self.transport.write(
+                _build_pat_frame(
+                    b"1000",
+                    0,
+                    login_xml,
+                )
+            )
+            _LOGGER.info("PAT push login request sent (ident=%s)", push_ident)
+            self.mesg = None
             return
         if self.mesg is not None:
-            xml: bytes = etree.tostring(
-                self._convert_dict_to_xml(self.mesg), pretty_print=False
-            )
-            mesg = b"@ieM%04d%04d0000%s%04d" % (len(xml), 0, self._xor(xml), 0)
-            self.transport.write(mesg)
+            xml = etree.tostring(self._convert_dict_to_xml(self.mesg), pretty_print=False)
+            self.transport.write(b"@ieM%04d%04d0000%s%04d" % (len(xml), 0, self._xor(xml), 0))
             self.mesg = None
 
     def handle_close(self):
         self._close()
 
     def _close(self):
-        self._print("iAlarmMkPushClient._close: Device connection close!")
-        try:
-            if self.transport and not self.transport.is_closing():
-                self.transport.close()
-
-            if self.on_con_lost and not self.on_con_lost.done():
-                self.on_con_lost.set_result(True)
-
-        except Exception as e:
-            self._print(
-                f"iAlarmMkPushClient._close: Device connection close! Exception: {e}"
-            )
+        if self.transport is not None and not self.transport.is_closing():
+            self.transport.close()
+        if self.on_con_lost is not None and not self.on_con_lost.done():
+            self.on_con_lost.set_result(True)
 
     async def _keepalive(self):
-        if self.transport is None:
-            self._print(
-                "iAlarmMkPushClient._keepalive: Transport not ready, cannot send message."
-            )
-            return
-        mesg = b"%maI"
-        self.transport.write(mesg)
-        self.mesg = None
-        self._print("iAlarmMkPushClient._keepalive, sent messagge:" + str(mesg))
+        if self.transport is not None and not self.transport.is_closing():
+            self.transport.write(b"%maI")
+            _LOGGER.debug("PAT keepalive TX")
+            self.mesg = None
 
     def _print(self, data, exception: Exception | None = None):
         if exception is not None:
-            _LOGGER.error(
-                "%s: %s",
-                data,
-                exception,
-                exc_info=(
-                    type(exception),
-                    exception,
-                    exception.__traceback__,
-                ),
-            )
+            _LOGGER.error("%s: %s", data, exception, exc_info=(type(exception), exception, exception.__traceback__))
         else:
             _LOGGER.debug("%s", data)
 
 
 def BOL(en):
-    if en == True:
-        return "BOL|T"
-    else:
-        return "BOL|F"
+    return "BOL|T" if en else "BOL|F"
 
 
 def DTA(t):
     dta = time.strftime("%Y.%m.%d.%H.%M.%S", t)
-    return "DTA,%d|%s" % (len(dta), dta)
+    return "DTA,%d|%s" % (len(dta.encode("utf-8")), dta)
 
 
 def PWD(text):
-    return "PWD,%d|%s" % (len(text), text)
+    text = str(text)
+    return "PWD,%d|%s" % (len(text.encode("utf-8")), text)
 
 
 def S32(val, pos=0):
@@ -1325,92 +1326,58 @@ def S32(val, pos=0):
 
 
 def MAC(mac):
-    return "MAC,%d|%d" % (len(mac), mac)
+    mac = str(mac)
+    return "MAC,%d|%s" % (len(mac.encode("utf-8")), mac)
 
 
 def IPA(ip):
-    return "IPA,%d|%d" % (len(ip), ip)
+    ip = str(ip)
+    return "IPA,%d|%s" % (len(ip.encode("utf-8")), ip)
 
 
 def STR(text):
     text = str(text)
-    return "STR,%d|%s" % (len(text), text)
+    return "STR,%d|%s" % (len(text.encode("utf-8")), text)
 
 
-def TYP(val, typ=[]):
+def TYP(val, typ=None):
+    typ = typ or []
     try:
         return "TYP,%s|%d" % (typ[val], val)
-    except IndexError:
+    except (IndexError, TypeError):
         return "TYP,NONE,|%d" % val
 
 
 Cid = {
-    "1100": "Personal ambulance",
-    "1101": "Emergency",
-    "1110": "Fire",
-    "1120": "Emergency",
-    "1131": "Perimeter",
-    "1132": "Burglary",
-    "1133": "24 hour",
-    "1134": "Delay",
-    "1137": "Dismantled",
-    "1301": "System AC fault",
-    "1302": "System battery failure",
-    "1306": "Programming changes",
-    "1350": "Communication failure",
-    "1351": "Telephone line fault",
-    "1370": "Circuit fault",
-    "1381": "Detector lost",
-    "1384": "Low battery detector",
-    "1401": "Disarm report",
-    "1406": "Alarm canceled",
-    "1455": "Automatic arming failed",
-    "1570": "Bypass Report",
+    "1100": "Personal ambulance", "1101": "Emergency", "1110": "Fire",
+    "1120": "Emergency", "1131": "Perimeter", "1132": "Burglary",
+    "1133": "24 hour", "1134": "Delay", "1137": "Dismantled",
+    "1301": "System AC fault", "1302": "System battery failure",
+    "1306": "Programming changes", "1350": "Communication failure",
+    "1351": "Telephone line fault", "1370": "Circuit fault",
+    "1381": "Detector lost", "1384": "Low battery detector",
+    "1401": "Disarm report", "1406": "Alarm canceled",
+    "1455": "Automatic arming failed", "1570": "Bypass Report",
     "1601": "Manual communication test reports",
-    "1602": "Communications test reports",
-    "3301": "System AC recovery",
-    "3302": "System battery recovery",
-    "3350": "Communication resumes",
-    "3351": "Telephone line to restore",
-    "3370": "Loop recovery",
-    "3381": "Detector loss recovery",
-    "3384": "Detector low voltage recovery",
-    "3401": "Arming Report",
-    "3441": "Staying Report",
-    "3570": "Bypass recovery",
-    "3456": "Parzial Report",
+    "1602": "Communications test reports", "3301": "System AC recovery",
+    "3302": "System battery recovery", "3350": "Communication resumes",
+    "3351": "Telephone line to restore", "3370": "Loop recovery",
+    "3381": "Detector loss recovery", "3384": "Detector low voltage recovery",
+    "3401": "Arming Report", "3441": "Staying Report",
+    "3570": "Bypass recovery", "3456": "Parzial Report",
 }
 
 TZ = {
-    0: "GMT-12:00",
-    1: "GMT-11:00",
-    2: "GMT-10:00",
-    3: "GMT-09:00",
-    4: "GMT-08:00",
-    5: "GMT-07:00",
-    6: "GMT-06:00",
-    7: "GMT-05:00",
-    8: "GMT-04:00",
-    9: "GMT-03:30",
-    10: "GMT-03:00",
-    11: "GMT-02:00",
-    12: "GMT-01:00",
-    13: "GMT",
-    14: "GMT+01:00",
-    15: "GMT+02:00",
-    16: "GMT+03:00",
-    17: "GMT+04:00",
-    18: "GMT+05:00",
-    19: "GMT+05:30",
-    20: "GMT+05:45",
-    21: "GMT+06:00",
-    22: "GMT+06:30",
-    23: "GMT+07:00",
-    24: "GMT+08:00",
-    25: "GMT+09:00",
-    26: "GMT+09:30",
-    27: "GMT+10:00",
-    28: "GMT+11:00",
-    29: "GMT+12:00",
+    0: "GMT-12:00", 1: "GMT-11:00", 2: "GMT-10:00",
+    3: "GMT-09:00", 4: "GMT-08:00", 5: "GMT-07:00",
+    6: "GMT-06:00", 7: "GMT-05:00", 8: "GMT-04:00",
+    9: "GMT-03:30", 10: "GMT-03:00", 11: "GMT-02:00",
+    12: "GMT-01:00", 13: "GMT", 14: "GMT+01:00",
+    15: "GMT+02:00", 16: "GMT+03:00", 17: "GMT+04:00",
+    18: "GMT+05:00", 19: "GMT+05:30", 20: "GMT+05:45",
+    21: "GMT+06:00", 22: "GMT+06:30", 23: "GMT+07:00",
+    24: "GMT+08:00", 25: "GMT+09:00", 26: "GMT+09:30",
+    27: "GMT+10:00", 28: "GMT+11:00", 29: "GMT+12:00",
     30: "GMT+13:00",
 }
+
