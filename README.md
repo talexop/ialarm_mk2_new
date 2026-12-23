@@ -62,7 +62,7 @@ Install the integration and restart Home Assistant. To install a pre-release, en
 
 ### Manual installation
 
-1. Download the desired release from [GitHub releases](https://github.com/mistermax80/ialarm_mk2/releases).
+1. Download the desired release from [GitHub releases](https://github.com/talexop/ialarm_mk2_new/releases).
 2. Copy the release's `custom_components/ialarm_mk2` directory into `<config>/custom_components/ialarm_mk2`, preserving its contents.
 3. Restart Home Assistant.
 
@@ -102,31 +102,31 @@ The tests mock communication and do not connect to a real alarm panel.
 - [ialarm-mk2](https://github.com/mistermax80/ialarm_mk2)
 
 [hacs-custom-shield]: https://img.shields.io/badge/HACS-Custom%20Repository-blue?style=for-the-badge
-[hacs]: https://hacs.xyz/repository/github/mistermax80/ialarm_mk2
+[hacs]: https://hacs.xyz/repository/github/talexop/ialarm_mk2_new
 
-[stable-shield]: https://img.shields.io/github/v/release/mistermax80/ialarm_mk2?label=Stable&sort=semver&style=for-the-badge
-[stable]: https://github.com/mistermax80/ialarm_mk2/releases/latest
+[stable-shield]: https://img.shields.io/github/v/release/talexop/ialarm_mk2_new?label=Stable&sort=semver&style=for-the-badge
+[stable]: https://github.com/talexop/ialarm_mk2_new/releases/latest
 
-[prerelease-shield]: https://img.shields.io/github/v/release/mistermax80/ialarm_mk2?include_prereleases&label=Pre-Release&sort=semver&style=for-the-badge
-[prerelease]: https://github.com/mistermax80/ialarm_mk2/releases
+[prerelease-shield]: https://img.shields.io/github/v/release/talexop/ialarm_mk2_new?include_prereleases&label=Pre-Release&sort=semver&style=for-the-badge
+[prerelease]: https://github.com/talexop/ialarm_mk2_new/releases
 
-[downloads-shield]: https://img.shields.io/github/downloads/mistermax80/ialarm_mk2/total?style=for-the-badge
-[downloads]: https://github.com/mistermax80/ialarm_mk2/releases
+[downloads-shield]: https://img.shields.io/github/downloads/talexop/ialarm_mk2_new/total?style=for-the-badge
+[downloads]: https://github.com/talexop/ialarm_mk2_new/releases
 
-[stars-shield]: https://img.shields.io/github/stars/mistermax80/ialarm_mk2?style=for-the-badge
-[stars]: https://github.com/mistermax80/ialarm_mk2/stargazers
+[stars-shield]: https://img.shields.io/github/stars/talexop/ialarm_mk2_new?style=for-the-badge
+[stars]: https://github.com/talexop/ialarm_mk2_new/stargazers
 
-[forks-shield]: https://img.shields.io/github/forks/mistermax80/ialarm_mk2?style=for-the-badge
-[forks]: https://github.com/mistermax80/ialarm_mk2/network/members
+[forks-shield]: https://img.shields.io/github/forks/talexop/ialarm_mk2_new?style=for-the-badge
+[forks]: https://github.com/talexop/ialarm_mk2_new/network/members
 
-[issues-shield]: https://img.shields.io/github/issues/mistermax80/ialarm_mk2?style=for-the-badge
-[issues]: https://github.com/mistermax80/ialarm_mk2/issues
+[issues-shield]: https://img.shields.io/github/issues/talexop/ialarm_mk2_new?style=for-the-badge
+[issues]: https://github.com/talexop/ialarm_mk2_new/issues
 
-[lastcommit-shield]: https://img.shields.io/github/last-commit/mistermax80/ialarm_mk2?style=for-the-badge
-[lastcommit]: https://github.com/mistermax80/ialarm_mk2/commits/main
+[lastcommit-shield]: https://img.shields.io/github/last-commit/talexop/ialarm_mk2_new?style=for-the-badge
+[lastcommit]: https://github.com/talexop/ialarm_mk2_new/commits/main
 
-[license-shield]: https://img.shields.io/github/license/mistermax80/ialarm_mk2?style=for-the-badge
-[license]: https://github.com/mistermax80/ialarm_mk2/blob/main/LICENSE
+[license-shield]: https://img.shields.io/github/license/talexop/ialarm_mk2_new?style=for-the-badge
+[license]: https://github.com/talexop/ialarm_mk2_new/blob/main/LICENSE
 
 [maintenance-shield]: https://img.shields.io/maintenance/yes/2026?style=for-the-badge
-[maintenance]: https://github.com/mistermax80/ialarm_mk2
+[maintenance]: https://github.com/talexop/ialarm_mk2_new
