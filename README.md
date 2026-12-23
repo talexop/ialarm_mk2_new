@@ -101,3 +101,32 @@ The tests mock communication and do not connect to a real alarm panel.
 - [ialarm-mqtt](https://github.com/maxill1/ialarm-mqtt)
 - [ialarm-mk2](https://github.com/mistermax80/ialarm_mk2)
 
+[hacs-custom-shield]: https://img.shields.io/badge/HACS-Custom%20Repository-blue?style=for-the-badge
+[hacs]: https://hacs.xyz/repository/github/mistermax80/ialarm_mk2
+
+[stable-shield]: https://img.shields.io/github/v/release/mistermax80/ialarm_mk2?label=Stable&sort=semver&style=for-the-badge
+[stable]: https://github.com/mistermax80/ialarm_mk2/releases/latest
+
+[prerelease-shield]: https://img.shields.io/github/v/release/mistermax80/ialarm_mk2?include_prereleases&label=Pre-Release&sort=semver&style=for-the-badge
+[prerelease]: https://github.com/mistermax80/ialarm_mk2/releases
+
+[downloads-shield]: https://img.shields.io/github/downloads/mistermax80/ialarm_mk2/total?style=for-the-badge
+[downloads]: https://github.com/mistermax80/ialarm_mk2/releases
+
+[stars-shield]: https://img.shields.io/github/stars/mistermax80/ialarm_mk2?style=for-the-badge
+[stars]: https://github.com/mistermax80/ialarm_mk2/stargazers
+
+[forks-shield]: https://img.shields.io/github/forks/mistermax80/ialarm_mk2?style=for-the-badge
+[forks]: https://github.com/mistermax80/ialarm_mk2/network/members
+
+[issues-shield]: https://img.shields.io/github/issues/mistermax80/ialarm_mk2?style=for-the-badge
+[issues]: https://github.com/mistermax80/ialarm_mk2/issues
+
+[lastcommit-shield]: https://img.shields.io/github/last-commit/mistermax80/ialarm_mk2?style=for-the-badge
+[lastcommit]: https://github.com/mistermax80/ialarm_mk2/commits/main
+
+[license-shield]: https://img.shields.io/github/license/mistermax80/ialarm_mk2?style=for-the-badge
+[license]: https://github.com/mistermax80/ialarm_mk2/blob/main/LICENSE
+
+[maintenance-shield]: https://img.shields.io/maintenance/yes/2026?style=for-the-badge
+[maintenance]: https://github.com/mistermax80/ialarm_mk2
