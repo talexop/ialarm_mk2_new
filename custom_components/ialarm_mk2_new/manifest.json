@@ -1,14 +1,14 @@
 {
-  "domain": "ialarm_mk2",
+  "domain": "ialarm_mk2_new",
   "name": "iAlarm-MK Integration 2",
   "version": "2.3.0-alpha.9",
   "codeowners": ["@mistermax80"],
-  "loggers": ["ialarm_mk2"],
+  "loggers": ["ialarm_mk2_new"],
   "config_flow": true,
   "config_entry": true,
   "dependencies": [],
-  "documentation": "https://github.com/mistermax80/ialarm_mk2",
-  "issue_tracker": "https://github.com/mistermax80/ialarm_mk2/issues",
+  "documentation": "https://vscode.dev/github/talexop/ialarm_mk2_new",
+  "issue_tracker": "https://vscode.dev/github/talexop/ialarm_mk2_new/issues",
   "iot_class": "cloud_polling",
   "integration_type": "hub",
   "requirements": ["lxml","xmltodict"]
