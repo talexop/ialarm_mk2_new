@@ -1,8 +1,8 @@
 {
   "domain": "ialarm_mk2_new",
   "name": "iAlarm-MK Integration 2",
-  "version": "2.3.0-alpha.9",
-  "codeowners": ["@mistermax80"],
+  "version": "2.4.0",
+  "codeowners": ["@talexop"],
   "loggers": ["ialarm_mk2_new"],
   "config_flow": true,
   "config_entry": true,
