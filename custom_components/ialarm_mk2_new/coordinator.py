@@ -240,7 +240,7 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         if lastRealUpdateStatus is not None:
             self.hub.lastRealUpdateStatus = lastRealUpdateStatus
 
-        self.hass.bus.async_fire("ialarm_mk2_event", event_data)
+        self.hass.bus.async_fire("ialarm_mk2_new_event", event_data)
         self.hass.async_create_task(self.async_update_data())
 
     def callback_only_status(self, data_in: dict) -> None:
