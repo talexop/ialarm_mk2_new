@@ -32,8 +32,8 @@ class SensorData:
     zone_name: str
     zone_type: int
     state: int
-    last_fetch_time: datetime
-    last_battery_change_date: date
+    last_fetch_time: datetime | None
+    last_battery_change_date: date | None
 
 
 @dataclass
@@ -81,14 +81,8 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
 
         self.hub.ialarmmk.set_keepalive_callback(self._handle_keepalive)
 
-        # self.sensors: list[IAlarmmkSensor] = []
-        # self.sensors_bat: list[IAlarmmkSensorBattery] = []
-        # self.connectivity_sensor: list[IAlarmmkConnectivity] = []
-        # Allarme inizializzato
         alarm_data = AlarmData()
-        # Lista vuota di sensori, se ancora non disponibili
         sensors_data: list[SensorData] = []
-        # Inizializzazione completa dell'oggetto Data
         self.data = CoordinatorData(alarm_data=alarm_data, sensors_data=sensors_data)
 
         self._transition_timeout = 15
@@ -98,19 +92,32 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         self.num_read_ok: int = 0
         self.num_read_ko: int = 0
 
+    def _setup_fetch_sensors_and_zones(self) -> tuple[list, list]:
+        """Run blocking setup socket calls inside the executor thread."""
+        client = self.hub.ialarmmk.ialarmmkClient
+        client.login()
+        _LOGGER.debug("Login OK.")
+        ids_sensors = client.GetSensor()
+        _LOGGER.debug("Retrieve sensors list OK. Sensors: %s", ids_sensors)
+        zones = client.GetZone()
+        _LOGGER.debug("Retrieve zones list OK. Zones: %s", zones)
+        client.logout()
+        _LOGGER.debug("Logout OK.")
+        return ids_sensors, zones
+
     async def _async_setup(self):
         _LOGGER.info("Setup data updater...")
 
         try:
-            # Start the subscription in the background
-            tasks = get_active_tasks(IALARMMK_P2P_PREFIX_TASK_NAME + "SUBS")
+            task_prefix = f"{IALARMMK_P2P_PREFIX_TASK_NAME}SUBS_{self.config_entry.entry_id[:8]}"
+            tasks = get_active_tasks(task_prefix)
             _LOGGER.debug(
                 "Check if exist threads for '%s': %s",
-                IALARMMK_P2P_PREFIX_TASK_NAME + "SUBS",
+                task_prefix,
                 len(tasks),
             )
             if len(tasks) < 1:
-                task_name = f"{IALARMMK_P2P_PREFIX_TASK_NAME + 'SUBS'}_{random.randint(100, 999)}"
+                task_name = f"{task_prefix}_{random.randint(100, 999)}"
                 self._subscription_task = asyncio.create_task(
                     self.hub.ialarmmk.subscribe(task_name), name=task_name
                 )
@@ -119,17 +126,27 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
                 _LOGGER.warning(
                     "Existing Subscription Task: %s", self._subscription_task
                 )
-                # TODO RECUPERARE IL THREAD E METTERLO IN _subscription_task OPPURE CHIUDERE IL PRECEDENTE E RIAPRIRLO NUOVO
 
-            self.hub.ialarmmk.ialarmmkClient.login()
-            _LOGGER.debug("Login OK.")
-            idsSensors = self.hub.ialarmmk.ialarmmkClient.GetSensor()
-            _LOGGER.debug("Retrieve sensors list OK.")
-            zones = self.hub.ialarmmk.ialarmmkClient.GetZone()
-            # _LOGGER.debug("Retrieve zones list OK. Zones: %s",zones)
-            _LOGGER.debug("Retrieve zones list OK.")
-            self.hub.ialarmmk.ialarmmkClient.logout()
-            _LOGGER.debug("Logout OK.")
+            idsSensors = None
+            zones = None
+            for attempt in range(3):
+                try:
+                    idsSensors, zones = await self.hass.async_add_executor_job(
+                        self._setup_fetch_sensors_and_zones
+                    )
+                    break
+                except Exception as err:
+                    _LOGGER.warning(
+                        "Setup attempt %d/3 failed (%s). Retrying...",
+                        attempt + 1,
+                        err,
+                    )
+                    await self.hass.async_add_executor_job(
+                        self.hub.ialarmmk.ialarmmkClient.logout
+                    )
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(1)
 
             alarm_data = AlarmData(
                 state=0,
@@ -137,13 +154,17 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
             )
             sensors_data: list[SensorData] = []
 
+            added_indices = set()
             for index, id_sensor in enumerate(idsSensors):
                 if id_sensor:
+                    zone = zones[index] if index < len(zones) else {}
+                    zone_name = zone.get("Name") or f"Sensor {index}"
+                    zone_type = int(zone.get("Type", 0))
                     sensor = SensorData(
                         index,
                         id_sensor,
-                        zones[index].get("Name", "Unamed"),
-                        int(zones[index].get("Type", 0)),
+                        zone_name,
+                        zone_type,
                         0,
                         None,
                         self.config_entry.options.get(
@@ -151,10 +172,30 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
                         ),
                     )
                     sensors_data.append(sensor)
+                    added_indices.add(index)
+
+            for index, zone in enumerate(zones):
+                if index in added_indices:
+                    continue
+                zone_name = (zone.get("Name") or "").strip()
+                zone_type = int(zone.get("Type", 0))
+                if zone_name or zone_type in (1, 2):
+                    unique_id = f"{self.config_entry.entry_id}_zone_{index}"
+                    sensor = SensorData(
+                        index,
+                        unique_id,
+                        zone_name or f"Zone {index}",
+                        zone_type,
+                        0,
+                        None,
+                        self.config_entry.options.get(
+                            f"last_battery_change_{unique_id}", None
+                        ),
+                    )
+                    sensors_data.append(sensor)
             _LOGGER.debug("Sensors sensors_data: %s", sensors_data)
             self.data = CoordinatorData(alarm_data, sensors_data)
 
-            # Read static panel diagnostics once during setup.
             try:
                 diagnostics = await self.hass.async_add_executor_job(
                     self.hub.ialarmmk.get_diagnostics
@@ -171,7 +212,9 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
 
         except Exception:
             _LOGGER.exception("Error in setup entities.")
-            self.hub.ialarmmk.ialarmmkClient.logout()
+            await self.hass.async_add_executor_job(
+                self.hub.ialarmmk.ialarmmkClient.logout
+            )
             _LOGGER.error("Logout OK.")
             raise
 
@@ -197,10 +240,7 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         if lastRealUpdateStatus is not None:
             self.hub.lastRealUpdateStatus = lastRealUpdateStatus
 
-        # Evento personalizzato con nome "ialarm_mk_event"
         self.hass.bus.async_fire("ialarm_mk2_event", event_data)
-
-        # Schedule the update
         self.hass.async_create_task(self.async_update_data())
 
     def callback_only_status(self, data_in: dict) -> None:
@@ -226,11 +266,7 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         user_id = data_in.get("user_id")
         self.hub.changed_by = user_id
         _LOGGER.debug("user_id: %s", user_id)
-        """if user_id is not None:
-            user_name = self.get_user_name(user_id)
-            self.hub.changed_by = user_name if user_name else "Sconosciuto"
-        """
-        # Schedule the update
+
         self.hass.async_create_task(self.async_update_data())
 
     async def get_user_name(self, user_id):
@@ -238,7 +274,7 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         user = await self.hass.auth.async_get_user(user_id)
         if user:
             return user.name
-        return None  # Se l'utente non esiste o non è trovato
+        return None
 
     async def async_update_data(self) -> None:
         """Update the data and notify about the new state."""
@@ -263,12 +299,8 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         try:
             async with timeout(30):
                 result = await self.hass.async_add_executor_job(self._fetch_device_data)
-
                 result.alarm_data.last_keeplive_ts = self._last_keepalive_ts
-
                 return result
-
-            # await self.async_update_data()
         except Exception as error:
             _LOGGER.exception("Error during fetch data.")
             raise UpdateFailed(error) from error
@@ -279,6 +311,7 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         _LOGGER.debug("Coordinator data: %s", self.data)
 
         return_data = copy.deepcopy(self.data)
+        log = ""
 
         try:
             status: int = self.hub.ialarmmk.get_status()
@@ -324,29 +357,78 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
             max_attempts = 3
 
             while attempts < max_attempts:
+                dev_status_ok = False
                 try:
-                    if self.num_read_ok >= 1000:
-                        _LOGGER.debug("Reset connection token.")
-                        self.hub.ialarmmk.ialarmmkClient.logout()
-                        self.num_read_ok = 0
-                        self.num_read_ko = 0
-                    self.hub.ialarmmk.ialarmmkClient.login()
-                    _LOGGER.debug("Login ok.")
-                    status = self.hub.ialarmmk.ialarmmkClient.GetByWay()
-                    _LOGGER.debug("Retrieve last sensors status.")
-                    _LOGGER.debug("Status: %s", status)
-                    self.num_read_ok += 1
+                    with self.hub.ialarmmk.ialarmmkClient._lock:
+                        if self.num_read_ok >= 1000:
+                            _LOGGER.debug("Reset connection token.")
+                            self.hub.ialarmmk.ialarmmkClient.logout()
+                            self.num_read_ok = 0
+                            self.num_read_ko = 0
+                        self.hub.ialarmmk.ialarmmkClient.login()
+                        _LOGGER.debug("Login ok.")
 
-                    # Inizializza un messaggio di log e lo stato dei sensori
-                    log = ""
-                    for _idx, sensor in enumerate(return_data.sensors_data):
-                        sensor: SensorData
-                        state: int = status[int(sensor.index)]
-                        sensor.state = state
-                        sensor.last_fetch_time = datetime.now(tz)
+                        try:
+                            alarm_resp = self.hub.ialarmmk.ialarmmkClient.GetAlarmStatus()
+                            if (
+                                isinstance(alarm_resp, dict)
+                                and alarm_resp.get("DevStatus") is not None
+                            ):
+                                dev_status_ok = True
+                                polled_status = alarm_resp.get("DevStatus")
+                                self.hub.ialarmmk.status = polled_status
+                                if (
+                                    current_state not in transition_states
+                                    or self._transition_expired
+                                ):
+                                    return_data.alarm_data.state = polled_status
+                                    self.data.alarm_data.state = polled_status
+                                    if polled_status != current_state:
+                                        self.hass.loop.call_soon_threadsafe(
+                                            self.async_set_updated_data,
+                                            copy.deepcopy(return_data),
+                                        )
+                                _LOGGER.debug(
+                                    "Polled DevStatus: %s(%s)",
+                                    self.hub.ialarmmk.status_dict.get(polled_status),
+                                    polled_status,
+                                )
+                        except Exception as err:
+                            _LOGGER.warning("Failed to poll DevStatus: %s", err)
 
-                        log += f"\n- {sensor.zone_name}, state:{state}"
-                    break  # Se il blocco riesce, esci dal ciclo
+                        if self.hub.ialarmmk.ialarmmkClient.sock is None:
+                            _LOGGER.debug(
+                                "Socket is closed after GetAlarmStatus, re-logging in."
+                            )
+                            self.hub.ialarmmk.ialarmmkClient.login()
+
+                        try:
+                            status = self.hub.ialarmmk.ialarmmkClient.GetByWay()
+                        except Exception as err:
+                            if dev_status_ok:
+                                _LOGGER.warning(
+                                    "GetByWay timed out/failed (%s); keeping previous sensor states for this cycle.",
+                                    err,
+                                )
+                                self.hub.ialarmmk.ialarmmkClient.logout()
+                                self.num_read_ko += 1
+                                break
+                            raise
+
+                        _LOGGER.debug("Retrieve last sensors status.")
+                        _LOGGER.debug("Status: %s", status)
+                        self.num_read_ok += 1
+
+                        log = ""
+                        for _idx, sensor in enumerate(return_data.sensors_data):
+                            sensor: SensorData
+                            sensor_idx = int(sensor.index)
+                            if sensor_idx < len(status):
+                                state: int = status[sensor_idx]
+                                sensor.state = state
+                                sensor.last_fetch_time = datetime.now(tz)
+                                log += f"\n- {sensor.zone_name}, state:{state}"
+                        break
                 except Exception as e:
                     self.num_read_ko += 1
                     _LOGGER.exception(
@@ -361,13 +443,11 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
                         _LOGGER.error("Failed after %d attempts", max_attempts)
                         raise UpdateFailed(e) from e
                     _LOGGER.info(
-                        "Retrying... Attempt %d of %d in 5 seconds.",
+                        "Retrying... Attempt %d of %d in 2 seconds.",
                         attempts + 1,
                         max_attempts,
                     )
-                    _LOGGER.debug("Waiting 5 second before next attempt.")
-                    time.sleep(5)
-                    _LOGGER.debug("Finished waiting, retrying now.")
+                    time.sleep(2)
                 finally:
                     _LOGGER.debug(
                         "Numbers of update ok: %s, ko: %s",
@@ -399,13 +479,9 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
                 self._keepalive_timer.cancel()
                 self._keepalive_timer = None
 
-            # Stop receiving push events.
             self.hub.ialarmmk.set_callback(None, None)
-
-            # Stop keepalive and close push transport.
             self.hub.ialarmmk.cancel_subscription()
 
-            # Cancel and await the subscription task.
             if self._subscription_task is not None:
                 task = self._subscription_task
                 task.cancel()
@@ -415,15 +491,12 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
 
                 self._subscription_task = None
 
-            # Close command connection.
             await self.hass.async_add_executor_job(
                 self.hub.ialarmmk.ialarmmkClient.logout
             )
 
         finally:
-            # Stop coordinator scheduling.
             await super().async_shutdown()
-
             _LOGGER.info("iAlarm MK2 coordinator shutdown completed.")
 
     @ha_callback
@@ -436,14 +509,11 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         self._last_keepalive_ts = timestamp
         self.data.alarm_data.last_keeplive_ts = timestamp
 
-        # Notify entities without performing a TCP fetch.
         self.async_update_listeners()
 
-        # Cancel previous expiration timer.
         if self._keepalive_timer is not None:
             self._keepalive_timer.cancel()
 
-        # Schedule connectivity check after 2 minutes.
         self._keepalive_timer = asyncio.get_running_loop().call_later(
             121,
             self._expire_keepalive,
@@ -464,11 +534,8 @@ class iAlarmMk2Coordinator(DataUpdateCoordinator):
         if self._shutdown_done:
             return
 
-        # Ignore obsolete timer callbacks.
         if self._last_keepalive_ts != expected_timestamp:
             return
 
-        _LOGGER.warning("No push keepalive received for over 300 seconds.")
-
-        # is_on will now evaluate to False.
+        _LOGGER.warning("No push keepalive received for over 120 seconds.")
         self.async_update_listeners()
