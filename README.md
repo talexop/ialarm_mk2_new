@@ -1,4 +1,4 @@
-# iAlarm MK2 for Home Assistant
+# iAlarm MK2 new for Home Assistant
 
 [English](README.md) | [Italiano](README.it.md)
 
