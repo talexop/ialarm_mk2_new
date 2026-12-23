@@ -17,6 +17,9 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 import asyncio
 import json
 import logging
+import time
+import uuid
+from collections import OrderedDict
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -68,8 +71,9 @@ class iAlarmMkInterface:
     ZONE_LOW_BATTERY = 1 << 4
     ZONE_LOSS = 1 << 5
 
-    IALARMMK_P2P_DEFAULT_PORT = 18034
-    IALARMMK_P2P_DEFAULT_HOST = "47.91.74.102"
+    IALARMMK_P2P_DEFAULT_PORT = 8811
+    IALARMMK_P2P_DEFAULT_PUSH_PORT = 8821
+    IALARMMK_P2P_DEFAULT_HOST = "47.91.79.147"
 
     def __init__(
         self,
@@ -79,16 +83,51 @@ class iAlarmMkInterface:
         port: int,
         hass: HomeAssistant = None,
         logger=None,
+        identity_id: str = "",
+        pem: int = 0,
+        lang_code: int = 0,
+        push_port: int | None = None,
     ):
         """Impostazione."""
         self.host = host
-        self.port = port
+        self.port = int(port)
+        if push_port is not None:
+            self.push_port = int(push_port)
+        elif self.port in (
+            self.IALARMMK_P2P_DEFAULT_PORT,
+            self.IALARMMK_P2P_DEFAULT_PUSH_PORT,
+        ):
+            self.push_port = self.IALARMMK_P2P_DEFAULT_PUSH_PORT
+        else:
+            self.push_port = self.port
         self.uid = uid
         self.pwd = pwd
+        self.identity_id = (identity_id or "").strip() or str(uuid.uuid4())
+        self.pem = pem
+        self.lang_code = lang_code
 
         self.ialarmmkClient: iAlarmMkClient = iAlarmMkClient(
             self.host, self.port, self.uid, self.pwd
         )
+        # Attach optional Meian Push login attributes expected by login_updated()
+        self.ialarmmkClient.identity_id = self.identity_id
+        self.ialarmmkClient.pem = self.pem
+        self.ialarmmkClient.lang_code = self.lang_code
+
+        if (
+            self.push_port
+            in (
+                self.IALARMMK_P2P_DEFAULT_PORT,
+                self.IALARMMK_P2P_DEFAULT_PUSH_PORT,
+            )
+            and self.ialarmmkClient.account == self.ialarmmkClient.dev_id
+        ):
+            _LOGGER.warning(
+                "PAT uid %r is not formatted as 'email|dev_id'; push events for "
+                "all panels on the account will not be filtered by DevId.",
+                self.uid,
+            )
+
         self.status = None
         self.callback = None
         self.callback_only_status = None
@@ -96,8 +135,8 @@ class iAlarmMkInterface:
 
         self.push_client: iAlarmMkPushClient | None = None
         self.keepalive_callback = None
+        self._seen_alarm_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
 
-        # self.transport = None
         self._cancelled = False
 
         self._get_status()
@@ -120,7 +159,12 @@ class iAlarmMkInterface:
         retry_delay = 2
         connect_timeout = 15
 
-        _LOGGER.info("[%s] Push subscription started.", task_name)
+        _LOGGER.info(
+            "[%s] Push subscription started (%s:%s).",
+            task_name,
+            self.host,
+            self.push_port,
+        )
 
         try:
             while not self._cancelled:
@@ -131,22 +175,26 @@ class iAlarmMkInterface:
                 try:
                     client = iAlarmMkPushClient(
                         self.host,
-                        self.port,
+                        self.push_port,
                         self.uid,
                         self.set_status,
                         loop,
                         on_con_lost,
                         keepalive_callback=self.keepalive_callback,
+                        pwd=self.pwd,
                     )
+                    # Set before create_connection() triggers connection_made()/handle_write().
+                    client.identity_id = self.identity_id
+                    client.pem = self.pem
+                    client.lang_code = self.lang_code
 
                     self.push_client = client
 
-                    # Limit connection establishment time.
                     transport, _ = await asyncio.wait_for(
                         loop.create_connection(
                             lambda: client,
                             self.host,
-                            self.port,
+                            self.push_port,
                         ),
                         timeout=connect_timeout,
                     )
@@ -154,16 +202,22 @@ class iAlarmMkInterface:
                     client.transport = transport
 
                     _LOGGER.info(
-                        "[%s] Push connection established.",
+                        "[%s] Push connection established (%s:%s).",
                         task_name,
+                        self.host,
+                        self.push_port,
                     )
 
-                    # Wait for disconnection instead of sleeping.
                     await on_con_lost
 
+                    if client.last_keeplive_ts:
+                        retry_delay = 2
+
                     _LOGGER.warning(
-                        "[%s] Push connection lost.",
+                        "[%s] Push connection lost (%s:%s).",
                         task_name,
+                        self.host,
+                        self.push_port,
                     )
 
                 except asyncio.CancelledError:
@@ -175,8 +229,10 @@ class iAlarmMkInterface:
 
                 except (OSError, ConnectionError, TimeoutError) as err:
                     _LOGGER.warning(
-                        "[%s] Push connection error: %s",
+                        "[%s] Push connection error (%s:%s): %s",
                         task_name,
+                        self.host,
+                        self.push_port,
                         err,
                     )
 
@@ -187,7 +243,6 @@ class iAlarmMkInterface:
                     )
 
                 finally:
-                    # Close only this connection's transport.
                     if client is not None:
                         client.handle_stop_connect()
 
@@ -237,15 +292,26 @@ class iAlarmMkInterface:
 
     def _get_status(self):
         _LOGGER.debug("Retrieving DevStatus...")
-        try:
-            self.ialarmmkClient.login()
-            self.status = self.ialarmmkClient.GetAlarmStatus().get("DevStatus")
-            _LOGGER.debug(
-                "DevStatus: %s(%s)", self.status_dict.get(self.status), self.status
-            )
-            self.ialarmmkClient.logout()
-        except Exception:
-            self.status = self.UNAVAILABLE
+        with self.ialarmmkClient._lock:
+            try:
+                self.ialarmmkClient.login()
+                resp = self.ialarmmkClient.GetAlarmStatus()
+                _LOGGER.debug("Initial GetAlarmStatus response: %s", resp)
+                if isinstance(resp, dict) and resp.get("DevStatus") is not None:
+                    self.status = resp.get("DevStatus")
+                    _LOGGER.debug(
+                        "DevStatus: %s(%s)", self.status_dict.get(self.status), self.status
+                    )
+                else:
+                    self.status = self.UNAVAILABLE
+            except Exception as err:
+                _LOGGER.warning("Failed to retrieve initial DevStatus: %s", err)
+                self.status = self.UNAVAILABLE
+            finally:
+                try:
+                    self.ialarmmkClient.logout()
+                except Exception:
+                    pass
 
     def get_status(self):
         """Return value local variable."""
@@ -253,9 +319,44 @@ class iAlarmMkInterface:
 
     def set_status(self, data_event_received):
         """Recupera i dati dell'evento ed imposta lo stato dell'allarme."""
-        # Ottieni il nuovo stato
-        cid = int(data_event_received.get("Cid"))
-        # Mappatura degli stati
+        event_dev_id = str(data_event_received.get("DevId") or "").strip()
+        expected_dev_id = str(self.ialarmmkClient.dev_id or "").strip()
+        expected_account = str(self.ialarmmkClient.account or "").strip()
+        if (
+            event_dev_id
+            and expected_dev_id
+            and expected_dev_id != expected_account
+            and event_dev_id.casefold() != expected_dev_id.casefold()
+        ):
+            _LOGGER.debug(
+                "Ignoring push event for DevId %s (this entry handles %s)",
+                event_dev_id,
+                expected_dev_id,
+            )
+            return
+
+        alarm_id = str(data_event_received.get("AlarmId") or "").strip()
+        if alarm_id:
+            dedup_key = (event_dev_id.casefold(), alarm_id)
+            if dedup_key in self._seen_alarm_ids:
+                _LOGGER.debug(
+                    "Ignoring duplicate push event AlarmId=%s for DevId=%s",
+                    alarm_id,
+                    event_dev_id,
+                )
+                return
+            self._seen_alarm_ids[dedup_key] = None
+            while len(self._seen_alarm_ids) > 256:
+                self._seen_alarm_ids.popitem(last=False)
+
+        _LOGGER.info("Push event received: %s", data_event_received)
+        raw_cid = data_event_received.get("Cid")
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError):
+            _LOGGER.warning("Invalid Cid in push event: %s", raw_cid)
+            cid = 0
+
         status_map = {
             1401: 1,
             1406: 1,
@@ -286,6 +387,7 @@ class iAlarmMkInterface:
 
         event_data = {
             "Name": data_event_received.get("Name"),
+            "DevId": event_dev_id,
             "Aid": data_event_received.get("Aid"),
             "Cid": cid,
             "Status": self.status,
@@ -294,12 +396,10 @@ class iAlarmMkInterface:
             "ZoneName": data_event_received.get("ZoneName"),
             "Zone": data_event_received.get("Zone"),
             "Err": data_event_received.get("Err"),
-            "Json": json.dumps(data_event_received),
+            "Json": json.dumps(data_event_received, default=str),
         }
 
-        # Invoca il callback se definito
         if self.callback:
-            # _LOGGER.debug("Invoke callback to passing event data: %s", event_data)
             self.callback(event_data)
         else:
             _LOGGER.debug("Callback is None.")
@@ -337,105 +437,118 @@ class iAlarmMkInterface:
             ),
         }
 
-        try:
-            self.ialarmmkClient.login()
+        with self.ialarmmkClient._lock:
+            try:
+                for name, (command, allowed_fields) in commands.items():
+                    try:
+                        self.ialarmmkClient.login()
+                        response = command()
 
-            for name, (command, allowed_fields) in commands.items():
-                try:
-                    response = command()
+                        if not isinstance(response, dict):
+                            _LOGGER.warning(
+                                "Invalid %s diagnostics response: %s",
+                                name,
+                                type(response).__name__,
+                            )
+                            results[name] = None
+                            continue
 
-                    if not isinstance(response, dict):
+                        results[name] = {
+                            key: response[key] for key in allowed_fields if key in response
+                        }
+
+                    except Exception as err:
                         _LOGGER.warning(
-                            "Invalid %s diagnostics response: %s",
+                            "Failed to read %s diagnostics: %s",
                             name,
-                            type(response).__name__,
+                            type(err).__name__,
                         )
                         results[name] = None
-                        continue
+                    finally:
+                        time.sleep(0.15)
 
-                    # Only include explicitly allowed fields.
-                    results[name] = {
-                        key: response[key] for key in allowed_fields if key in response
-                    }
-
-                except Exception as err:
-                    _LOGGER.warning(
-                        "Failed to read %s diagnostics: %s",
-                        name,
-                        type(err).__name__,
-                    )
-                    results[name] = None
-
-        finally:
-            self.ialarmmkClient.logout()
+            finally:
+                self.ialarmmkClient.logout()
 
         return results
 
-    def set_zone_bypass(self, zone_index: int, enabled: bool) -> None:
+    def set_zone_bypass(self, zone_index: int, enabled: bool) -> dict | None:
         """Set the bypass state for a specific zone."""
-        try:
-            self.ialarmmkClient.login()
+        with self.ialarmmkClient._lock:
+            try:
+                self.ialarmmkClient.login()
 
-            _LOGGER.info(
-                "Setting zone %s bypass to %s.",
-                zone_index,
-                enabled,
-            )
+                _LOGGER.info(
+                    "Setting zone %s bypass to %s.",
+                    zone_index,
+                    enabled,
+                )
 
-            response = self.ialarmmkClient.SetByWay(
-                zone_index,
-                enabled,
-            )
+                response = self.ialarmmkClient.SetByWay(
+                    zone_index,
+                    enabled,
+                )
 
-            _LOGGER.debug(
-                "SetByWay response for zone %s: %s",
-                zone_index,
-                response,
-            )
+                _LOGGER.debug(
+                    "SetByWay response for zone %s: %s",
+                    zone_index,
+                    response,
+                )
 
-        except Exception as err:
-            _LOGGER.error(
-                "Failed to set bypass for zone %s: %s",
-                zone_index,
-                err,
-            )
-            raise
+                if isinstance(response, dict):
+                    err_val = response.get("Err")
+                    if err_val not in (None, 0, "0", "00"):
+                        raise RuntimeError(
+                            f"Bypass command rejected for zone {zone_index} (error {err_val!r})"
+                        )
 
-        finally:
-            self.ialarmmkClient.logout()
+                return response
+
+            except Exception as err:
+                _LOGGER.error(
+                    "Failed to set bypass for zone %s: %s",
+                    zone_index,
+                    err,
+                )
+                raise
+
+            finally:
+                self.ialarmmkClient.logout()
 
     def reboot(self):
         """Send reboot command to iAlarm-MK panel."""
         _LOGGER.info("Sending reboot command to iAlarm-MK.")
 
-        try:
-            self.ialarmmkClient.login()
-            response = self.ialarmmkClient.Reset(True)
+        with self.ialarmmkClient._lock:
+            try:
+                self.ialarmmkClient.login()
+                response = self.ialarmmkClient.Reset(True)
 
-            _LOGGER.info(
-                "iAlarm-MK reboot command response: %s",
-                response,
-            )
-
-            if response is None:
-                _LOGGER.warning(
-                    "Reboot response missing; command may have been executed."
+                _LOGGER.info(
+                    "iAlarm-MK reboot command response: %s",
+                    response,
                 )
-            elif isinstance(response, dict) and response.get("Err"):
-                raise RuntimeError(f"Reboot rejected: {response['Err']}")
 
-        finally:
-            self.ialarmmkClient.logout()
+                if response is None:
+                    _LOGGER.warning(
+                        "Reboot response missing; command may have been executed."
+                    )
+                elif isinstance(response, dict) and response.get("Err"):
+                    raise RuntimeError(f"Reboot rejected: {response['Err']}")
+
+            finally:
+                self.ialarmmkClient.logout()
 
     def cancel_alarm(self, user_id: str | None) -> None:
         """Command for cancel alarm."""
-        try:
-            self.ialarmmkClient.login()
-            self.ialarmmkClient.SetAlarmStatus(self.CANCEL)
-            self._set_status(self.DISARMED, user_id)
-            self.ialarmmkClient.logout()
-        except Exception as e:
-            _LOGGER.error("Error canceling alarm: %s", e)
+        with self.ialarmmkClient._lock:
+            try:
+                self.ialarmmkClient.login()
+                self.ialarmmkClient.SetAlarmStatus(self.CANCEL)
+                self._set_status(self.DISARMED, user_id)
+                self.ialarmmkClient.logout()
+            except Exception as e:
+                _LOGGER.error("Error canceling alarm: %s", e)
 
     def arm_stay(self, user_id: str | None) -> None:
         """Command for arm alarm."""
@@ -457,46 +570,55 @@ class iAlarmMkInterface:
         self, command: int, local_status: int, user_id: str | None
     ) -> None:
         """Validate the acknowledgement without retrying or changing state policy."""
-        try:
+        with self.ialarmmkClient._lock:
             try:
-                self.ialarmmkClient.login()
-            except Exception:
-                raise AlarmCommandError(
-                    "Unable to establish the alarm session; command not sent."
-                ) from None
+                try:
+                    self.ialarmmkClient.login()
+                except Exception:
+                    raise AlarmCommandError(
+                        "Unable to establish the alarm session; command not sent."
+                    ) from None
 
-            try:
-                response = self.ialarmmkClient.SetAlarmStatus(command)
-            except Exception:
-                raise AlarmCommandError(
-                    "Alarm command outcome is not confirmed: no valid response was "
-                    "received. The command may have been executed; check the panel "
-                    "before repeating it."
-                ) from None
+                try:
+                    response = self.ialarmmkClient.SetAlarmStatus(command)
+                    _LOGGER.debug(
+                        "SetAlarmStatus(%s) response: %s", command, response
+                    )
+                except Exception as err:
+                    _LOGGER.error("SetAlarmStatus(%s) failed: %s", command, err)
+                    raise AlarmCommandError(
+                        "Alarm command outcome is not confirmed: no valid response was "
+                        "received. The command may have been executed; check the panel "
+                        "before repeating it."
+                    ) from None
 
-            if not isinstance(response, dict) or type(response.get("Err")) is not int:
-                raise AlarmCommandError(
-                    "Alarm command outcome is not confirmed: the response is invalid "
-                    "or incomplete. Check the panel before repeating the command."
-                )
-            if response["Err"] != 0:
-                raise AlarmCommandError(
-                    f"The panel rejected the alarm command (error {response['Err']})."
-                )
+                if not isinstance(response, dict):
+                    raise AlarmCommandError(
+                        f"Alarm command outcome is not confirmed: invalid response {response!r}."
+                    )
 
-            try:
-                self._set_status(local_status, user_id, raise_on_error=True)
-            except Exception:
-                raise AlarmCommandUpdateError(
-                    "The panel accepted the alarm command, but the local state "
-                    "notification failed. Check the panel before repeating the command."
-                ) from None
-        finally:
-            try:
-                self.ialarmmkClient.logout()
-            except Exception:
-                # Cleanup failure must not mask the command outcome or leak secrets.
-                _LOGGER.warning("Unable to close the alarm command session.")
+                err_val = response.get("Err")
+                if err_val not in (None, 0, "0", "00"):
+                    raise AlarmCommandError(
+                        f"The panel rejected the alarm command (error {err_val!r})."
+                    )
+
+                confirmed_status = response.get("DevStatus", local_status)
+                if confirmed_status is None:
+                    confirmed_status = local_status
+
+                try:
+                    self._set_status(confirmed_status, user_id, raise_on_error=True)
+                except Exception:
+                    raise AlarmCommandUpdateError(
+                        "The panel accepted the alarm command, but the local state "
+                        "notification failed. Check the panel before repeating the command."
+                    ) from None
+            finally:
+                try:
+                    self.ialarmmkClient.logout()
+                except Exception:
+                    _LOGGER.warning("Unable to close the alarm command session.")
 
     def _set_status(
         self, status, user_id: str | None, *, raise_on_error: bool = False
@@ -506,12 +628,10 @@ class iAlarmMkInterface:
                 asyncio.run_coroutine_threadsafe(
                     self.async_set_status(status, user_id), self.hass.loop
                 ).result()
-                # Puoi anche loggare il risultato se necessario
                 _LOGGER.debug("Status updated successfully: %s", status)
             except Exception as e:
                 if raise_on_error:
                     raise
-                # Gestisci l'eccezione e logga l'errore
                 _LOGGER.error("Error updating status: %s", e)
 
     async def async_set_status(self, status, user_id: str | None) -> None:
@@ -527,15 +647,16 @@ class iAlarmMkInterface:
 
     def get_mac(self) -> dict:
         """For retrieve MAC address."""
-        self.ialarmmkClient.login()
-        network_info = self.ialarmmkClient.GetNet()
-        self.ialarmmkClient.logout()
+        with self.ialarmmkClient._lock:
+            self.ialarmmkClient.login()
+            network_info = self.ialarmmkClient.GetNet()
+            self.ialarmmkClient.logout()
         if network_info is not None:
             mac = network_info.get("Mac", "")
             name = network_info.get("Name", "iAlarm-MK")
             return_data = {"Mac": mac, "Name": name}
-        if mac:
-            return return_data
+            if mac:
+                return return_data
         raise ConnectionError(
             "An error occurred trying to connect to the alarm "
             "system or received an unexpected reply"
